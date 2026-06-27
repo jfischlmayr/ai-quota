@@ -1,0 +1,23 @@
+
+╭──────────────────────────────────────────────────────────────────────────╮
+│  /stats model                                                           │
+│                                                                         │
+│  Session Statistics                                                     │
+│                                                                         │
+│  Tokens                                                                 │
+│  ├── Input tokens:     34,210                                           │
+│  ├── Output tokens:    12,847                                           │
+│  ├── Cached tokens:     8,003                                           │
+│  ├── Thought tokens:   41,520                                           │
+│  └── Tool tokens:       5,680                                           │
+│  Total session tokens: 102,260                                          │
+│                                                                         │
+│  Daily Requests                                                         │
+│  ├── Pro: 450 requests                                                  │
+│  └── Flash: 120 requests                                                │
+│                                                                         │
+│  Model: gemini-2.5-pro                                                  │
+│  Plan: AI Pro (1,500 req/day)                                           │
+│                                                                         │
+│  Press Esc to close                                                     │
+╰──────────────────────────────────────────────────────────────────────────╯

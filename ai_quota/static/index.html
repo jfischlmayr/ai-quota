@@ -1,0 +1,1003 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-quota</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<style>
+  :root {
+    --bg: #0d1117;
+    --card-bg: #161b22;
+    --text: #e6edf3;
+    --text-dim: #8b949e;
+    --border: #30363d;
+    --card-shadow: 0 1px 3px rgba(0,0,0,0.4), 0 0 0 1px var(--border);
+    --green: #33cc33;
+    --yellow: #ffcc00;
+    --orange: #ff8c00;
+    --red: #ff3333;
+    --gauge-bg: #21262d;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    --font-mono: "SF Mono", "Cascadia Code", "Fira Code", "JetBrains Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  }
+
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa;
+      --card-bg: #ffffff;
+      --text: #1f2328;
+      --text-dim: #656d76;
+      --border: #d0d7de;
+      --card-shadow: 0 1px 3px rgba(0,0,0,0.08), 0 0 0 1px var(--border);
+      --gauge-bg: #d0d7de;
+    }
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+  }
+
+  /* Header */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--card-bg);
+  }
+  .header-title {
+    font-size: 18px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    letter-spacing: -0.5px;
+  }
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+  .refresh-label {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    display: inline-block;
+    transition: background 0.3s;
+  }
+  .status-dot.error { background: var(--red); }
+  .last-update { font-size: 12px; color: var(--text-dim); }
+
+  /* Main layout */
+  .main {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px 24px 40px;
+  }
+
+  /* Provider grid */
+  .provider-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+    margin-bottom: 28px;
+  }
+
+  /* Cards */
+  .card {
+    background: var(--card-bg);
+    border-radius: 8px;
+    box-shadow: var(--card-shadow);
+    padding: 20px;
+    transition: box-shadow 0.2s;
+  }
+  .card:hover {
+    box-shadow: 0 4px 12px rgba(0,0,0,0.3), 0 0 0 1px var(--border);
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    text-transform: capitalize;
+  }
+  .card-subtitle {
+    font-size: 12px;
+    color: var(--text-dim);
+    margin-bottom: 14px;
+  }
+
+  /* Gauge layout inside card */
+  .gauges-container {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .gauge-primary {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .gauge-secondary-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 16px;
+  }
+  .gauge-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .gauge-label {
+    font-size: 11px;
+    color: var(--text-dim);
+    text-align: center;
+    margin-top: 2px;
+    max-width: 140px;
+  }
+  .gauge-reset {
+    font-size: 10px;
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    margin-top: 1px;
+  }
+
+  /* History section */
+  .section-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 12px;
+  }
+  .history-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .history-controls select {
+    background: var(--card-bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 13px;
+    font-family: var(--font-sans);
+    cursor: pointer;
+    outline: none;
+  }
+  .history-controls select:focus {
+    border-color: var(--green);
+  }
+  .time-range-btns {
+    display: flex;
+    gap: 0;
+  }
+  .time-range-btns button {
+    background: var(--card-bg);
+    color: var(--text-dim);
+    border: 1px solid var(--border);
+    padding: 5px 12px;
+    font-size: 12px;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: all 0.15s;
+  }
+  .time-range-btns button:first-child { border-radius: 6px 0 0 6px; }
+  .time-range-btns button:last-child { border-radius: 0 6px 6px 0; }
+  .time-range-btns button:not(:first-child) { border-left: none; }
+  .time-range-btns button.active {
+    background: var(--green);
+    color: #000;
+    border-color: var(--green);
+  }
+  .time-range-btns button:hover:not(.active) {
+    background: var(--border);
+    color: var(--text);
+  }
+
+  .chart-wrapper {
+    background: var(--card-bg);
+    border-radius: 8px;
+    box-shadow: var(--card-shadow);
+    padding: 16px;
+    margin-bottom: 28px;
+  }
+  .chart-wrapper canvas {
+    width: 100%;
+    height: 220px;
+    display: block;
+  }
+  .chart-empty {
+    text-align: center;
+    color: var(--text-dim);
+    padding: 40px 0;
+    font-size: 13px;
+  }
+
+  /* Events section */
+  .events-list {
+    list-style: none;
+  }
+  .events-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+  }
+  .events-list li:last-child { border-bottom: none; }
+  .event-dot {
+    width: 8px;
+    height: 8px;
+    min-width: 8px;
+    border-radius: 50%;
+    margin-top: 6px;
+  }
+  .event-dot.limit_hit { background: var(--red); }
+  .event-dot.threshold_crossed { background: var(--orange); }
+  .event-dot.reset { background: #58a6ff; }
+  .event-dot.underused_window { background: var(--text-dim); }
+  .event-time {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    min-width: 120px;
+  }
+  .event-source {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .event-type {
+    font-weight: 600;
+    font-size: 12px;
+  }
+  .event-detail {
+    color: var(--text-dim);
+    font-size: 12px;
+  }
+  .no-events {
+    text-align: center;
+    color: var(--text-dim);
+    padding: 24px 0;
+    font-size: 13px;
+  }
+
+  /* Empty state */
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 300px;
+    color: var(--text-dim);
+    text-align: center;
+  }
+  .empty-state-icon {
+    font-size: 48px;
+    margin-bottom: 16px;
+    opacity: 0.4;
+  }
+  .empty-state-msg {
+    font-size: 16px;
+    font-weight: 500;
+  }
+  .empty-state-sub {
+    font-size: 13px;
+    margin-top: 6px;
+  }
+  @keyframes pulse-dim {
+    0%, 100% { opacity: 0.6; }
+    50% { opacity: 1; }
+  }
+  .pulse { animation: pulse-dim 2s ease-in-out infinite; }
+
+  /* Responsive */
+  @media (max-width: 600px) {
+    .header { padding: 10px 16px; }
+    .main { padding: 12px 12px 32px; }
+    .provider-grid { grid-template-columns: 1fr; }
+    .chart-wrapper canvas { height: 180px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <div class="header-title">ai-quota</div>
+  <div class="header-right">
+    <span class="last-update" id="lastUpdate"></span>
+    <span class="refresh-label" id="refreshLabel"></span>
+    <span class="status-dot" id="statusDot" title="Connection status"></span>
+  </div>
+</div>
+
+<div class="main" id="mainContent">
+  <div class="empty-state pulse" id="emptyState">
+    <div class="empty-state-icon">&#x25D4;</div>
+    <div class="empty-state-msg">No data yet</div>
+    <div class="empty-state-sub">Waiting for first scrape...</div>
+  </div>
+
+  <div id="dashboardContent" style="display:none;">
+    <div class="provider-grid" id="providerGrid"></div>
+
+    <div class="section-title">History</div>
+    <div class="history-controls">
+      <select id="historyWindowSelect">
+        <option value="">Select a quota window...</option>
+      </select>
+      <div class="time-range-btns">
+        <button data-days="1">1d</button>
+        <button data-days="7" class="active">7d</button>
+        <button data-days="30">30d</button>
+      </div>
+    </div>
+    <div class="chart-wrapper">
+      <canvas id="historyChart"></canvas>
+      <div class="chart-empty" id="chartEmpty">Select a quota window to view history</div>
+    </div>
+
+    <div class="section-title">Recent Events</div>
+    <div class="card" id="eventsCard">
+      <div class="no-events" id="noEvents">Loading events...</div>
+      <ul class="events-list" id="eventsList" style="display:none;"></ul>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  "use strict";
+
+  // ---------------------------------------------------------------
+  // Constants
+  // ---------------------------------------------------------------
+  const REFRESH_MS = 5000;
+  const COLOUR_BANDS = [
+    [95, "#ff3333"],
+    [80, "#ff8c00"],
+    [50, "#ffcc00"],
+    [0,  "#33cc33"],
+  ];
+
+  // ---------------------------------------------------------------
+  // State
+  // ---------------------------------------------------------------
+  let currentState = null;
+  let selectedWindow = null; // {provider, account, window_key}
+  let selectedDays = 7;
+  let refreshTimer = null;
+  let connected = true;
+  let refreshCountdown = REFRESH_MS / 1000;
+  let countdownTimer = null;
+
+  // ---------------------------------------------------------------
+  // DOM refs
+  // ---------------------------------------------------------------
+  const $statusDot = document.getElementById("statusDot");
+  const $lastUpdate = document.getElementById("lastUpdate");
+  const $refreshLabel = document.getElementById("refreshLabel");
+  const $emptyState = document.getElementById("emptyState");
+  const $dashboard = document.getElementById("dashboardContent");
+  const $providerGrid = document.getElementById("providerGrid");
+  const $historySelect = document.getElementById("historyWindowSelect");
+  const $historyChart = document.getElementById("historyChart");
+  const $chartEmpty = document.getElementById("chartEmpty");
+  const $eventsList = document.getElementById("eventsList");
+  const $noEvents = document.getElementById("noEvents");
+
+  // ---------------------------------------------------------------
+  // Utilities
+  // ---------------------------------------------------------------
+  function colorForPercent(pct) {
+    for (const [threshold, color] of COLOUR_BANDS) {
+      if (pct >= threshold) return color;
+    }
+    return "#33cc33";
+  }
+
+  function formatRelativeTime(isoStr) {
+    if (!isoStr) return "";
+    const target = new Date(isoStr);
+    const now = new Date();
+    const diffMs = target - now;
+    const absDiff = Math.abs(diffMs);
+
+    if (absDiff < 60000) return diffMs > 0 ? "resets in <1m" : "reset <1m ago";
+
+    const minutes = Math.floor(absDiff / 60000);
+    const hours = Math.floor(absDiff / 3600000);
+    const days = Math.floor(absDiff / 86400000);
+
+    if (diffMs > 0) {
+      if (hours < 1) return "resets in " + minutes + "m";
+      if (hours < 24) return "resets in " + hours + "h " + (minutes % 60) + "m";
+      if (days < 7) return "resets in " + days + "d";
+      const month = target.toLocaleString("en", { month: "short" });
+      return "resets " + month + " " + target.getDate();
+    } else {
+      if (hours < 1) return "reset " + minutes + "m ago";
+      if (hours < 24) return "reset " + hours + "h ago";
+      return "reset " + days + "d ago";
+    }
+  }
+
+  function formatEventTime(isoStr) {
+    if (!isoStr) return "";
+    const d = new Date(isoStr);
+    const now = new Date();
+    const pad = n => String(n).padStart(2, "0");
+    const time = pad(d.getHours()) + ":" + pad(d.getMinutes());
+    if (d.toDateString() === now.toDateString()) return "Today " + time;
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    if (d.toDateString() === yesterday.toDateString()) return "Yesterday " + time;
+    const month = d.toLocaleString("en", { month: "short" });
+    return month + " " + d.getDate() + " " + time;
+  }
+
+  // ---------------------------------------------------------------
+  // SVG Gauge
+  // ---------------------------------------------------------------
+  function createGaugeSVG(percent, size) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", size);
+    svg.setAttribute("height", size * 0.65);
+    svg.setAttribute("viewBox", "0 0 " + size + " " + (size * 0.65));
+
+    const radius = size * 0.38;
+    const cx = size / 2;
+    const cy = size * 0.55;
+    const strokeWidth = Math.max(size * 0.08, 4);
+
+    // Background arc
+    const bgPath = document.createElementNS(ns, "path");
+    const bgD = describeArc(cx, cy, radius, 180, 360);
+    bgPath.setAttribute("d", bgD);
+    bgPath.setAttribute("fill", "none");
+    bgPath.setAttribute("stroke", "var(--gauge-bg)");
+    bgPath.setAttribute("stroke-width", strokeWidth);
+    bgPath.setAttribute("stroke-linecap", "round");
+    svg.appendChild(bgPath);
+
+    // Foreground arc
+    const clampedPct = Math.min(Math.max(percent, 0), 100);
+    if (clampedPct > 0) {
+      const fgEndAngle = 180 + (180 * clampedPct / 100);
+      const fgPath = document.createElementNS(ns, "path");
+      const fgD = describeArc(cx, cy, radius, 180, fgEndAngle);
+      fgPath.setAttribute("d", fgD);
+      fgPath.setAttribute("fill", "none");
+      fgPath.setAttribute("stroke", colorForPercent(clampedPct));
+      fgPath.setAttribute("stroke-width", strokeWidth);
+      fgPath.setAttribute("stroke-linecap", "round");
+      // For smooth transitions: set total length and use dash offset animation
+      const totalLen = Math.PI * radius;
+      fgPath.setAttribute("stroke-dasharray", totalLen);
+      fgPath.setAttribute("stroke-dashoffset", "0");
+      fgPath.style.transition = "stroke 0.4s, stroke-dasharray 0.6s ease-out";
+      svg.appendChild(fgPath);
+    }
+
+    // Center percentage text
+    const text = document.createElementNS(ns, "text");
+    text.setAttribute("x", cx);
+    text.setAttribute("y", cy - 2);
+    text.setAttribute("text-anchor", "middle");
+    text.setAttribute("dominant-baseline", "auto");
+    text.setAttribute("fill", "var(--text)");
+    text.setAttribute("font-family", "var(--font-mono)");
+    text.setAttribute("font-weight", "700");
+    text.setAttribute("font-size", Math.round(size * 0.2) + "px");
+    text.textContent = Math.round(percent) + "%";
+    svg.appendChild(text);
+
+    return svg;
+  }
+
+  function describeArc(cx, cy, r, startAngleDeg, endAngleDeg) {
+    const startRad = (Math.PI / 180) * startAngleDeg;
+    const endRad = (Math.PI / 180) * endAngleDeg;
+    const x1 = cx + r * Math.cos(startRad);
+    const y1 = cy + r * Math.sin(startRad);
+    const x2 = cx + r * Math.cos(endRad);
+    const y2 = cy + r * Math.sin(endRad);
+    const largeArc = (endAngleDeg - startAngleDeg) > 180 ? 1 : 0;
+    return "M " + x1 + " " + y1 + " A " + r + " " + r + " 0 " + largeArc + " 1 " + x2 + " " + y2;
+  }
+
+  // ---------------------------------------------------------------
+  // Render gauges
+  // ---------------------------------------------------------------
+  function renderGauges(state) {
+    const providers = state.providers || {};
+    const providerNames = Object.keys(providers).sort();
+
+    if (providerNames.length === 0) {
+      $emptyState.style.display = "";
+      $dashboard.style.display = "none";
+      return;
+    }
+
+    $emptyState.style.display = "none";
+    $dashboard.style.display = "";
+
+    // Rebuild grid
+    $providerGrid.innerHTML = "";
+
+    // Track available windows for history dropdown
+    const windowOptions = [];
+
+    for (const pName of providerNames) {
+      const pData = providers[pName];
+      const accounts = pData.accounts || {};
+      const accountNames = Object.keys(accounts).sort();
+      const multiAccount = accountNames.length > 1;
+
+      for (const aName of accountNames) {
+        const aData = accounts[aName];
+        const windows = aData.windows || {};
+        const windowKeys = Object.keys(windows);
+
+        const card = document.createElement("div");
+        card.className = "card";
+
+        const title = document.createElement("div");
+        title.className = "card-title";
+        title.textContent = pName;
+        card.appendChild(title);
+
+        if (multiAccount) {
+          const sub = document.createElement("div");
+          sub.className = "card-subtitle";
+          sub.textContent = aName;
+          card.appendChild(sub);
+        }
+
+        if (windowKeys.length === 0) {
+          const noData = document.createElement("div");
+          noData.style.cssText = "text-align:center;padding:2rem 0;opacity:0.4;font-size:0.9rem";
+          noData.textContent = "No data yet";
+          card.appendChild(noData);
+          $providerGrid.appendChild(card);
+          continue;
+        }
+
+        // Sort: highest percent_used first
+        windowKeys.sort((a, b) => (windows[b].percent_used || 0) - (windows[a].percent_used || 0));
+
+        const container = document.createElement("div");
+        container.className = "gauges-container";
+
+        // Primary gauge (highest usage)
+        const primaryKey = windowKeys[0];
+        const primaryWin = windows[primaryKey];
+        const primaryGauge = createGaugeItem(primaryWin, primaryKey, 160);
+        primaryGauge.className = "gauge-primary";
+        container.appendChild(primaryGauge);
+
+        // Track option
+        windowOptions.push({
+          provider: pName, account: aName, window_key: primaryKey,
+          label: pName + "/" + aName + "/" + (primaryWin.label || primaryKey)
+        });
+
+        // Secondary gauges
+        if (windowKeys.length > 1) {
+          const secRow = document.createElement("div");
+          secRow.className = "gauge-secondary-row";
+          for (let i = 1; i < windowKeys.length; i++) {
+            const wKey = windowKeys[i];
+            const wData = windows[wKey];
+            const item = createGaugeItem(wData, wKey, 100);
+            secRow.appendChild(item);
+            windowOptions.push({
+              provider: pName, account: aName, window_key: wKey,
+              label: pName + "/" + aName + "/" + (wData.label || wKey)
+            });
+          }
+          container.appendChild(secRow);
+        }
+
+        card.appendChild(container);
+        $providerGrid.appendChild(card);
+      }
+    }
+
+    // Update history dropdown (preserve selection if possible)
+    updateHistoryDropdown(windowOptions);
+  }
+
+  function createGaugeItem(winData, winKey, size) {
+    const pct = winData.percent_used || 0;
+    const label = winData.label || winKey;
+    const resetsAt = winData.resets_at || "";
+
+    const item = document.createElement("div");
+    item.className = "gauge-item";
+
+    const svg = createGaugeSVG(pct, size);
+    item.appendChild(svg);
+
+    const labelEl = document.createElement("div");
+    labelEl.className = "gauge-label";
+    labelEl.textContent = label;
+    item.appendChild(labelEl);
+
+    if (resetsAt) {
+      const resetEl = document.createElement("div");
+      resetEl.className = "gauge-reset";
+      resetEl.textContent = formatRelativeTime(resetsAt);
+      item.appendChild(resetEl);
+    }
+
+    return item;
+  }
+
+  // ---------------------------------------------------------------
+  // History dropdown
+  // ---------------------------------------------------------------
+  function updateHistoryDropdown(options) {
+    const prevVal = $historySelect.value;
+    $historySelect.innerHTML = '<option value="">Select a quota window...</option>';
+
+    for (const opt of options) {
+      const el = document.createElement("option");
+      const val = opt.provider + "|" + opt.account + "|" + opt.window_key;
+      el.value = val;
+      el.textContent = opt.label;
+      $historySelect.appendChild(el);
+    }
+
+    // Restore prior selection if still valid
+    if (prevVal) {
+      const exists = Array.from($historySelect.options).some(o => o.value === prevVal);
+      if (exists) {
+        $historySelect.value = prevVal;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // History chart
+  // ---------------------------------------------------------------
+  async function fetchAndDrawChart() {
+    const val = $historySelect.value;
+    if (!val) {
+      $historyChart.style.display = "none";
+      $chartEmpty.style.display = "";
+      $chartEmpty.textContent = "Select a quota window to view history";
+      return;
+    }
+
+    const [provider, account, windowKey] = val.split("|");
+    const url = "/api/history?provider=" + encodeURIComponent(provider) +
+      "&account=" + encodeURIComponent(account) +
+      "&window=" + encodeURIComponent(windowKey) +
+      "&days=" + selectedDays;
+
+    try {
+      const res = await fetch(url);
+      const data = await res.json();
+
+      if (!Array.isArray(data) || data.length === 0) {
+        $historyChart.style.display = "none";
+        $chartEmpty.style.display = "";
+        $chartEmpty.textContent = "No history data for this window";
+        return;
+      }
+
+      $chartEmpty.style.display = "none";
+      $historyChart.style.display = "";
+      drawChart(data);
+    } catch (err) {
+      $chartEmpty.style.display = "";
+      $chartEmpty.textContent = "Failed to load history";
+      $historyChart.style.display = "none";
+    }
+  }
+
+  function drawChart(data) {
+    const canvas = $historyChart;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const width = rect.width - 32; // padding
+    const height = 220;
+
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = width + "px";
+    canvas.style.height = height + "px";
+
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, width, height);
+
+    const padLeft = 44;
+    const padRight = 16;
+    const padTop = 12;
+    const padBottom = 28;
+    const chartW = width - padLeft - padRight;
+    const chartH = height - padTop - padBottom;
+
+    // Parse data
+    const points = data.map(d => ({
+      t: new Date(d.captured_at).getTime(),
+      v: d.percent_used
+    }));
+    points.sort((a, b) => a.t - b.t);
+
+    const tMin = points[0].t;
+    const tMax = points[points.length - 1].t;
+    const tRange = tMax - tMin || 1;
+
+    function xFor(t) { return padLeft + ((t - tMin) / tRange) * chartW; }
+    function yFor(v) { return padTop + chartH - (Math.min(v, 100) / 100) * chartH; }
+
+    // Grid lines (y)
+    ctx.strokeStyle = "var(--border)";
+    ctx.lineWidth = 0.5;
+    // Read computed style for border color
+    const computedBorder = getComputedStyle(document.documentElement).getPropertyValue("--border").trim();
+    const computedDim = getComputedStyle(document.documentElement).getPropertyValue("--text-dim").trim();
+
+    for (const pct of [0, 25, 50, 75, 100]) {
+      const y = yFor(pct);
+      ctx.beginPath();
+      ctx.strokeStyle = computedBorder;
+      ctx.lineWidth = 0.5;
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + chartW, y);
+      ctx.stroke();
+
+      ctx.fillStyle = computedDim;
+      ctx.font = "10px " + getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim().split(",")[0].replace(/"/g, "");
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pct + "%", padLeft - 6, y);
+    }
+
+    // Threshold lines at 80% and 95%
+    for (const thPct of [80, 95]) {
+      const y = yFor(thPct);
+      ctx.beginPath();
+      ctx.strokeStyle = thPct === 95 ? "rgba(255,51,51,0.35)" : "rgba(255,140,0,0.35)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + chartW, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // X-axis date labels
+    const labelCount = Math.min(6, Math.max(2, Math.floor(chartW / 80)));
+    ctx.fillStyle = computedDim;
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (let i = 0; i <= labelCount; i++) {
+      const t = tMin + (tRange * i / labelCount);
+      const x = xFor(t);
+      const d = new Date(t);
+      const pad2 = n => String(n).padStart(2, "0");
+      let label;
+      if (selectedDays <= 1) {
+        label = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+      } else {
+        label = d.toLocaleString("en", { month: "short" }) + " " + d.getDate();
+      }
+      ctx.fillText(label, x, padTop + chartH + 6);
+    }
+
+    // Gradient fill under line
+    const lastPct = points[points.length - 1].v;
+    const lineColor = colorForPercent(lastPct);
+
+    const gradient = ctx.createLinearGradient(0, padTop, 0, padTop + chartH);
+    gradient.addColorStop(0, lineColor + "40");
+    gradient.addColorStop(1, lineColor + "05");
+
+    ctx.beginPath();
+    ctx.moveTo(xFor(points[0].t), yFor(points[0].v));
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(xFor(points[i].t), yFor(points[i].v));
+    }
+    ctx.lineTo(xFor(points[points.length - 1].t), padTop + chartH);
+    ctx.lineTo(xFor(points[0].t), padTop + chartH);
+    ctx.closePath();
+    ctx.fillStyle = gradient;
+    ctx.fill();
+
+    // Line
+    ctx.beginPath();
+    ctx.moveTo(xFor(points[0].t), yFor(points[0].v));
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(xFor(points[i].t), yFor(points[i].v));
+    }
+    ctx.strokeStyle = lineColor;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+  }
+
+  // ---------------------------------------------------------------
+  // Events
+  // ---------------------------------------------------------------
+  async function fetchAndRenderEvents() {
+    try {
+      const res = await fetch("/api/events?days=1");
+      const events = await res.json();
+
+      if (!Array.isArray(events) || events.length === 0) {
+        $eventsList.style.display = "none";
+        $noEvents.style.display = "";
+        $noEvents.textContent = "No recent events";
+        return;
+      }
+
+      $noEvents.style.display = "none";
+      $eventsList.style.display = "";
+      $eventsList.innerHTML = "";
+
+      // Show newest first
+      const sorted = events.slice().reverse();
+
+      for (const ev of sorted) {
+        const li = document.createElement("li");
+
+        const dot = document.createElement("span");
+        dot.className = "event-dot " + (ev.event_type || "");
+        li.appendChild(dot);
+
+        const time = document.createElement("span");
+        time.className = "event-time";
+        time.textContent = formatEventTime(ev.occurred_at);
+        li.appendChild(time);
+
+        const info = document.createElement("span");
+        info.style.display = "flex";
+        info.style.flexDirection = "column";
+        info.style.gap = "1px";
+
+        const typeEl = document.createElement("span");
+        typeEl.className = "event-type";
+        typeEl.textContent = (ev.event_type || "").replace(/_/g, " ");
+        info.appendChild(typeEl);
+
+        const src = document.createElement("span");
+        src.className = "event-source";
+        src.textContent = [ev.provider, ev.account, ev.window_key].filter(Boolean).join(" / ");
+        info.appendChild(src);
+
+        const detail = buildEventDetail(ev);
+        if (detail) {
+          const detEl = document.createElement("span");
+          detEl.className = "event-detail";
+          detEl.textContent = detail;
+          info.appendChild(detEl);
+        }
+
+        li.appendChild(info);
+        $eventsList.appendChild(li);
+      }
+    } catch (err) {
+      $noEvents.style.display = "";
+      $noEvents.textContent = "Failed to load events";
+      $eventsList.style.display = "none";
+    }
+  }
+
+  function buildEventDetail(ev) {
+    const parts = [];
+    const t = ev.event_type;
+    if (t === "reset" && ev.peak_percent != null) parts.push("peak " + ev.peak_percent + "%");
+    if (t === "limit_hit" && ev.end_percent != null) parts.push("at " + ev.end_percent + "%");
+    if (t === "threshold_crossed" && ev.threshold != null) parts.push("crossed " + ev.threshold + "%");
+    if (t === "underused_window" && ev.peak_percent != null) parts.push("peak " + ev.peak_percent + "%");
+    if (ev.metadata && ev.metadata.gap) parts.push("gap: " + ev.metadata.gap);
+    return parts.join(", ");
+  }
+
+  // ---------------------------------------------------------------
+  // Refresh loop
+  // ---------------------------------------------------------------
+  async function refreshState() {
+    try {
+      const res = await fetch("/api/state");
+      const state = await res.json();
+      currentState = state;
+      connected = true;
+      $statusDot.classList.remove("error");
+      $statusDot.title = "Connected";
+      renderGauges(state);
+      updateLastRefresh(state);
+    } catch (err) {
+      connected = false;
+      $statusDot.classList.add("error");
+      $statusDot.title = "Connection failed";
+    }
+  }
+
+  function updateLastRefresh(state) {
+    if (state && state.updated_at) {
+      const d = new Date(state.updated_at);
+      const pad = n => String(n).padStart(2, "0");
+      $lastUpdate.textContent = "data from " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+    }
+  }
+
+  function startCountdown() {
+    refreshCountdown = REFRESH_MS / 1000;
+    $refreshLabel.textContent = "↻ " + refreshCountdown + "s";
+    if (countdownTimer) clearInterval(countdownTimer);
+    countdownTimer = setInterval(function() {
+      refreshCountdown = Math.max(0, refreshCountdown - 1);
+      $refreshLabel.textContent = "↻ " + refreshCountdown + "s";
+    }, 1000);
+  }
+
+  // ---------------------------------------------------------------
+  // Event bindings
+  // ---------------------------------------------------------------
+  $historySelect.addEventListener("change", function() {
+    fetchAndDrawChart();
+  });
+
+  document.querySelectorAll(".time-range-btns button").forEach(function(btn) {
+    btn.addEventListener("click", function() {
+      document.querySelectorAll(".time-range-btns button").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      selectedDays = parseInt(btn.dataset.days, 10);
+      fetchAndDrawChart();
+    });
+  });
+
+  // Redraw chart on resize
+  let resizeTimeout;
+  window.addEventListener("resize", function() {
+    clearTimeout(resizeTimeout);
+    resizeTimeout = setTimeout(function() {
+      if ($historyChart.style.display !== "none") {
+        fetchAndDrawChart();
+      }
+    }, 200);
+  });
+
+  // ---------------------------------------------------------------
+  // Init
+  // ---------------------------------------------------------------
+  async function init() {
+    await refreshState();
+    fetchAndRenderEvents();
+    startCountdown();
+
+    refreshTimer = setInterval(function() {
+      refreshState();
+      fetchAndRenderEvents();
+      startCountdown();
+    }, REFRESH_MS);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

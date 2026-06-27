@@ -1,0 +1,15 @@
+
+▝▜▄     Gemini CLI v0.42.0
+▝▜▄
+▗▟▀    Signed in with Google /auth
+▝▀      Plan: Gemini Code Assist in Google One AI Ultra
+
+
+? for shortcuts
+────────────────────────────────────────────────────────────────────────────────
+Shift+Tab to accept edits
+▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+>   Type your message or @path/to/file
+▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+workspace (/directory)          sandbox            /model                  quota
+~/repos/ai-quota                no sandbox         Auto (Gemini 3)        42% used

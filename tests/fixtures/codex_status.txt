@@ -1,0 +1,16 @@
+
+› /status
+
+Rate Limits
+
+5h limit:                    [█████████████░░░░░░░] 65% left (resets 04:13 on 19 May)
+Weekly limit:                [████████████████░░░░] 78% left (resets 16:47 on 24 May)
+
+GPT-5.3-Codex-Spark limit:
+5h limit:                    [████████████████████] 100% left (resets 04:57 on 19 May)
+Weekly limit:                [██████████████████░░] 92% left (resets 23:57 on 25 May)
+
+Usage today: 47 requests
+Model: codex-1 (latest)
+
+›

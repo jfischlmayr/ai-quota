@@ -1,0 +1,189 @@
+"""Golden-file parser tests for each provider.
+
+Tests the PARSING logic only -- no tmux interaction needed.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ai_quota.providers.claude import _parse_usage_tab
+from ai_quota.providers.codex import _parse_status as codex_parse_status
+from ai_quota.providers.gemini import _parse_stats as gemini_parse_stats
+from ai_quota.providers.gemini import _parse_status_bar as gemini_parse_status_bar
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+# ── Claude ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def claude_fixture_text() -> str:
+    return (FIXTURES / "claude_usage_tab.txt").read_text()
+
+
+def test_claude_parse_session(claude_fixture_text: str) -> None:
+    windows = _parse_usage_tab(claude_fixture_text)
+    by_key = {w.key: w for w in windows}
+    assert "session" in by_key
+    assert by_key["session"].percent_used == 42
+
+
+def test_claude_parse_week(claude_fixture_text: str) -> None:
+    windows = _parse_usage_tab(claude_fixture_text)
+    by_key = {w.key: w for w in windows}
+    assert "week" in by_key
+    assert by_key["week"].percent_used == 18
+
+
+def test_claude_parse_week_sonnet(claude_fixture_text: str) -> None:
+    windows = _parse_usage_tab(claude_fixture_text)
+    by_key = {w.key: w for w in windows}
+    assert "week-sonnet" in by_key
+    assert by_key["week-sonnet"].percent_used == 12
+
+
+def test_claude_parse_all_keys(claude_fixture_text: str) -> None:
+    windows = _parse_usage_tab(claude_fixture_text)
+    keys = {w.key for w in windows}
+    assert keys == {"session", "week", "week-sonnet"}
+
+
+def test_claude_parse_resets_at(claude_fixture_text: str) -> None:
+    """The week and week-sonnet windows should have parsed resets_at dates."""
+    windows = _parse_usage_tab(claude_fixture_text)
+    by_key = {w.key: w for w in windows}
+    # "Resets 2026-05-23" should parse to a datetime.
+    assert by_key["week"].resets_at is not None
+    assert by_key["week"].resets_at.year == 2026
+    assert by_key["week"].resets_at.month == 5
+    assert by_key["week"].resets_at.day == 23
+
+    assert by_key["week-sonnet"].resets_at is not None
+    assert by_key["week-sonnet"].resets_at.day == 23
+
+
+# ── Codex ───────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def codex_fixture_text() -> str:
+    return (FIXTURES / "codex_status.txt").read_text()
+
+
+def test_codex_parse_5h(codex_fixture_text: str) -> None:
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert "5h" in by_key
+    # 65% left → 35% used
+    assert by_key["5h"].percent_used == 35
+
+
+def test_codex_parse_week(codex_fixture_text: str) -> None:
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert "week" in by_key
+    # 78% left → 22% used
+    assert by_key["week"].percent_used == 22
+
+
+def test_codex_parse_model_subsection(codex_fixture_text: str) -> None:
+    """Model sub-section windows get a slugified model suffix in the key."""
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert "5h-gpt-5-3-codex-spark" in by_key
+    assert by_key["5h-gpt-5-3-codex-spark"].percent_used == 0  # 100% left
+    assert "week-gpt-5-3-codex-spark" in by_key
+    assert by_key["week-gpt-5-3-codex-spark"].percent_used == 8  # 92% left
+
+
+def test_codex_parse_all_keys(codex_fixture_text: str) -> None:
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    keys = {w.key for w in windows}
+    assert keys == {"5h", "week", "5h-gpt-5-3-codex-spark", "week-gpt-5-3-codex-spark"}
+
+
+def test_codex_parse_resets_at(codex_fixture_text: str) -> None:
+    """Reset times in 'HH:MM on DD Mon' format should be parsed."""
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert by_key["5h"].resets_at is not None
+    assert by_key["5h"].resets_at.day == 19
+    assert by_key["5h"].resets_at.month == 5
+    assert by_key["week"].resets_at is not None
+    assert by_key["week"].resets_at.day == 24
+
+
+# ── Gemini ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture()
+def gemini_fixture_text() -> str:
+    return (FIXTURES / "gemini_stats.txt").read_text()
+
+
+def test_gemini_parse_daily_requests_pro(gemini_fixture_text: str) -> None:
+    windows = gemini_parse_stats(gemini_fixture_text, plan="ai-pro")
+    by_key = {w.key: w for w in windows}
+    assert "daily-requests-pro" in by_key
+    # 450 / 1500 = 30%
+    assert by_key["daily-requests-pro"].percent_used == 30
+
+
+def test_gemini_parse_daily_requests_flash(gemini_fixture_text: str) -> None:
+    windows = gemini_parse_stats(gemini_fixture_text, plan="ai-pro")
+    by_key = {w.key: w for w in windows}
+    assert "daily-requests-flash" in by_key
+    # 120 / 1500 = 8%
+    assert by_key["daily-requests-flash"].percent_used == 8
+
+
+def test_gemini_parse_session_tokens(gemini_fixture_text: str) -> None:
+    windows = gemini_parse_stats(gemini_fixture_text, plan="ai-pro")
+    by_key = {w.key: w for w in windows}
+    assert "session-tokens" in by_key
+    # Session tokens are informational -- always 0% (no hard cap).
+    assert by_key["session-tokens"].percent_used == 0
+    # The label should contain the raw token count.
+    assert "102,260" in by_key["session-tokens"].label
+
+
+def test_gemini_parse_all_keys(gemini_fixture_text: str) -> None:
+    windows = gemini_parse_stats(gemini_fixture_text, plan="ai-pro")
+    keys = {w.key for w in windows}
+    assert keys == {"daily-requests-pro", "daily-requests-flash", "session-tokens"}
+
+
+def test_gemini_different_plan_changes_percent(gemini_fixture_text: str) -> None:
+    """With a free plan (limit 1000) the Pro percentage should be higher."""
+    windows = gemini_parse_stats(gemini_fixture_text, plan="free")
+    by_key = {w.key: w for w in windows}
+    # 450 / 1000 = 45%
+    assert by_key["daily-requests-pro"].percent_used == 45
+
+
+# ── Gemini status bar ──────────────────────────────────────────────
+
+
+@pytest.fixture()
+def gemini_status_bar_text() -> str:
+    return (FIXTURES / "gemini_status_bar.txt").read_text()
+
+
+def test_gemini_status_bar_parse(gemini_status_bar_text: str) -> None:
+    windows = gemini_parse_status_bar(gemini_status_bar_text)
+    assert len(windows) == 1
+    assert windows[0].key == "daily-quota"
+    assert windows[0].percent_used == 42
+
+
+def test_gemini_status_bar_no_data() -> None:
+    windows = gemini_parse_status_bar("some random text with no percentage")
+    assert windows == []

@@ -1,0 +1,15 @@
+[Unit]
+Description=AI Quota Monitor
+Documentation=https://github.com/ai-quota/ai-quota
+After=network.target
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/ai-quota daemon
+Restart=on-failure
+RestartSec=30s
+WatchdogSec=600s
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
