@@ -1,4 +1,5 @@
 """Configuration loading from TOML."""
+
 from __future__ import annotations
 
 import logging
@@ -44,7 +45,7 @@ class ProviderConfig:
 @dataclass
 class AlertsConfig:
     enabled: bool = True
-    notify_command: str = "notify-send 'AI Quota' '{title}' '{body}'"
+    notify_command: str = "notify-send -a 'AI Quota' '{title}' '{body}'"
     notify_at_percent: list[int] = field(default_factory=lambda: [80, 95])
     notify_on_reset: bool = False
     notify_on_limit_hit: bool = True
@@ -134,7 +135,7 @@ def load_config(path: Path | None = None) -> Config:
         enabled=alerts_raw.get("enabled", True),
         notify_command=alerts_raw.get(
             "notify_command",
-            "notify-send 'AI Quota' '{title}' '{body}'",
+            "notify-send -a 'AI Quota' '{title}' '{body}'",
         ),
         notify_at_percent=alerts_raw.get("notify_at_percent", [80, 95]),
         notify_on_reset=alerts_raw.get("notify_on_reset", False),
