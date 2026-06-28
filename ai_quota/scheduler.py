@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 import random
 import threading
-import time
 from datetime import datetime, timezone
 from typing import Any
 
+from ai_quota.alerts import AlertManager
 from ai_quota.config import (
     BACKOFF_INTERVAL_MIN,
     DAILY_LAUNCH_CAP,
@@ -59,6 +59,7 @@ class Scheduler:
     def __init__(self, config: Config, storage: Storage) -> None:
         self._config = config
         self._storage = storage
+        self._alerts = AlertManager(config.alerts)
         self._stop_event = threading.Event()
 
     # ------------------------------------------------------------------
@@ -321,6 +322,9 @@ class Scheduler:
 
         for event in events:
             self._storage.record_event(event)
+
+        # 3b. Fire user notifications for the detected events (no-op if alerts disabled).
+        self._alerts.fire_for_events(events)
 
         # 4. Update state.json.
         self._update_state_json(provider_name, account.name, result, captured_at, events)
