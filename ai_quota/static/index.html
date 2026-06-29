@@ -211,12 +211,32 @@
   }
 
   .chart-wrapper {
+    position: relative;
     background: var(--card-bg);
     border-radius: 8px;
     box-shadow: var(--card-shadow);
     padding: 16px;
     margin-bottom: 28px;
   }
+  .chart-tooltip {
+    position: absolute;
+    display: none;
+    pointer-events: none;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: var(--card-shadow);
+    padding: 6px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text);
+    white-space: nowrap;
+    z-index: 10;
+    transform: translate(-50%, calc(-100% - 10px));
+  }
+  .chart-tooltip .tt-pct { font-weight: 600; }
+  .chart-tooltip .tt-time { color: var(--text-dim); }
   .chart-wrapper canvas {
     width: 100%;
     height: 220px;
@@ -350,6 +370,7 @@
     </div>
     <div class="chart-wrapper">
       <canvas id="historyChart"></canvas>
+      <div class="chart-tooltip" id="chartTooltip"></div>
       <div class="chart-empty" id="chartEmpty">Select a quota window to view history</div>
     </div>
 
@@ -398,7 +419,11 @@
   const $providerGrid = document.getElementById("providerGrid");
   const $historySelect = document.getElementById("historyWindowSelect");
   const $historyChart = document.getElementById("historyChart");
+  const $chartTooltip = document.getElementById("chartTooltip");
   const $chartEmpty = document.getElementById("chartEmpty");
+
+  // Screen-space geometry of the last-drawn chart, for hover hit-testing.
+  let chartPoints = [];
   const $eventsList = document.getElementById("eventsList");
   const $noEvents = document.getElementById("noEvents");
 
@@ -688,6 +713,10 @@
   // History chart
   // ---------------------------------------------------------------
   async function fetchAndDrawChart() {
+    // Reset hover state; drawChart repopulates it on success.
+    chartPoints = [];
+    $chartTooltip.style.display = "none";
+
     const val = $historySelect.value;
     if (!val) {
       $historyChart.style.display = "none";
@@ -824,10 +853,14 @@
     gradient.addColorStop(0, lineColor + "40");
     gradient.addColorStop(1, lineColor + "05");
 
+    // Step-after path: hold each measured value until the next sample, then
+    // jump vertically. Values between samples are unknown, so a linear slope
+    // would misrepresent the data.
     ctx.beginPath();
     ctx.moveTo(xFor(points[0].t), yFor(points[0].v));
     for (let i = 1; i < points.length; i++) {
-      ctx.lineTo(xFor(points[i].t), yFor(points[i].v));
+      ctx.lineTo(xFor(points[i].t), yFor(points[i - 1].v)); // hold previous value
+      ctx.lineTo(xFor(points[i].t), yFor(points[i].v));     // jump to new value
     }
     ctx.lineTo(xFor(points[points.length - 1].t), padTop + chartH);
     ctx.lineTo(xFor(points[0].t), padTop + chartH);
@@ -835,16 +868,50 @@
     ctx.fillStyle = gradient;
     ctx.fill();
 
-    // Line
+    // Line (step-after, same hold-then-jump shape as the fill)
     ctx.beginPath();
     ctx.moveTo(xFor(points[0].t), yFor(points[0].v));
     for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(xFor(points[i].t), yFor(points[i - 1].v));
       ctx.lineTo(xFor(points[i].t), yFor(points[i].v));
     }
     ctx.strokeStyle = lineColor;
     ctx.lineWidth = 2;
-    ctx.lineJoin = "round";
+    ctx.lineJoin = "miter";
     ctx.stroke();
+
+    // Record screen-space point geometry for hover tooltips.
+    chartPoints = points.map(p => ({ x: xFor(p.t), y: yFor(p.v), t: p.t, v: p.v }));
+  }
+
+  function formatTooltipTime(t) {
+    const d = new Date(t);
+    const pad2 = n => String(n).padStart(2, "0");
+    const date = d.toLocaleString("en", { month: "short" }) + " " + d.getDate();
+    const time = pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    return date + " " + time;
+  }
+
+  function handleChartHover(ev) {
+    if (!chartPoints.length) return;
+    const rect = $historyChart.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+
+    // Nearest point by x-distance.
+    let nearest = null, best = Infinity;
+    for (const p of chartPoints) {
+      const dx = Math.abs(p.x - mx);
+      if (dx < best) { best = dx; nearest = p; }
+    }
+    if (!nearest || best > 24) { $chartTooltip.style.display = "none"; return; }
+
+    $chartTooltip.innerHTML =
+      '<span class="tt-pct">' + Math.round(nearest.v) + '%</span> ' +
+      '<span class="tt-time">' + formatTooltipTime(nearest.t) + '</span>';
+    // Position relative to the wrapper (canvas offset within its padded parent).
+    $chartTooltip.style.left = (nearest.x + $historyChart.offsetLeft) + "px";
+    $chartTooltip.style.top = (nearest.y + $historyChart.offsetTop) + "px";
+    $chartTooltip.style.display = "block";
   }
 
   // ---------------------------------------------------------------
@@ -968,6 +1035,11 @@
   // ---------------------------------------------------------------
   $historySelect.addEventListener("change", function() {
     fetchAndDrawChart();
+  });
+
+  $historyChart.addEventListener("mousemove", handleChartHover);
+  $historyChart.addEventListener("mouseleave", function() {
+    $chartTooltip.style.display = "none";
   });
 
   document.querySelectorAll(".time-range-btns button").forEach(function(btn) {
