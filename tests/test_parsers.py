@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from ai_quota.providers.claude import _parse_usage_tab
+from datetime import datetime
+
+from ai_quota.panel import format_reset_display
+from ai_quota.providers.antigravity import _parse_refresh_delta
+from ai_quota.providers.claude import _parse_usage_tab, _try_parse_reset
 from ai_quota.providers.codex import _parse_status as codex_parse_status
 from ai_quota.providers.gemini import _parse_stats as gemini_parse_stats
 from ai_quota.providers.gemini import _parse_status_bar as gemini_parse_status_bar
@@ -63,6 +67,53 @@ def test_claude_parse_resets_at(claude_fixture_text: str) -> None:
 
     assert by_key["week-sonnet"].resets_at is not None
     assert by_key["week-sonnet"].resets_at.day == 23
+
+
+def test_claude_parse_reset_current_formats() -> None:
+    """Claude's current /usage reset strings (month+clock, time-only, tz suffix)."""
+    now = datetime(2026, 6, 29, 12, 0)
+
+    # Weekly: "Jul 1, 4pm (Europe/Vienna)" -> month/day + 24h clock, tz dropped.
+    weekly = _try_parse_reset("Jul 1, 4pm (Europe/Vienna)", now=now)
+    assert weekly == datetime(2026, 7, 1, 16, 0)
+
+    # Session time-only "9pm" later today.
+    assert _try_parse_reset("9pm (Europe/Vienna)", now=now) == datetime(2026, 6, 29, 21, 0)
+    # Time-only already passed today -> rolls to tomorrow.
+    assert _try_parse_reset("4am (Europe/Vienna)", now=now) == datetime(2026, 6, 30, 4, 0)
+
+    # Back-compat: ISO date and relative hint still parse.
+    assert _try_parse_reset("2026-05-23", now=now) == datetime(2026, 5, 23, 0, 0)
+    assert _try_parse_reset("in ~3h", now=now) == datetime(2026, 6, 29, 15, 0)
+
+    # Unparseable -> None.
+    assert _try_parse_reset("sometime soon", now=now) is None
+
+
+def test_claude_parse_reset_year_rollover() -> None:
+    """A month/day that already passed this year resolves to next year."""
+    now = datetime(2026, 12, 15, 12, 0)
+    assert _try_parse_reset("Jan 2, 9am", now=now) == datetime(2027, 1, 2, 9, 0)
+
+
+def test_format_reset_display() -> None:
+    """ISO reset timestamps render as short 'Mon D, HH:MM' labels (no seconds)."""
+    assert format_reset_display("2026-07-01T16:00:00") == "Jul 1, 16:00"
+    assert format_reset_display("2026-06-29T21:37:00") == "Jun 29, 21:37"
+    assert format_reset_display("") == ""
+    assert format_reset_display(None) == ""
+    # Unparseable input falls back to a trimmed string, never raises.
+    assert format_reset_display("garbage") == "garbage"
+
+
+def test_antigravity_refresh_delta() -> None:
+    """Antigravity's relative 'refreshes in Xh Ym' converts to an absolute time."""
+    now = datetime(2026, 6, 29, 21, 0)
+    assert _parse_refresh_delta("122h 36m", now=now) == datetime(2026, 7, 4, 23, 36)
+    assert _parse_refresh_delta("37m", now=now) == datetime(2026, 6, 29, 21, 37)
+    assert _parse_refresh_delta("2d 3h", now=now) == datetime(2026, 7, 2, 0, 0)
+    assert _parse_refresh_delta("", now=now) is None
+    assert _parse_refresh_delta("soon", now=now) is None
 
 
 # ── Codex ───────────────────────────────────────────────────────────

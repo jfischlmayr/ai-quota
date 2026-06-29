@@ -14,6 +14,7 @@ from ai_quota.config import (
     Config,
     load_config,
 )
+from ai_quota.panel import format_reset_display
 
 log = logging.getLogger(__name__)
 
@@ -185,7 +186,7 @@ def _format_summary_plain(state: dict[str, Any], provider_filter: str | None, ac
                 pct = w.get("percent_used", "?")
                 resets = w.get("resets_at", "") or ""
                 if resets:
-                    resets = resets[:16]
+                    resets = format_reset_display(resets)
                 rows.append((pname, aname, w.get("label", wkey), f"{pct}%", resets))
 
     if not rows:
@@ -238,7 +239,7 @@ def _format_summary_rich(state: dict[str, Any], provider_filter: str | None, acc
                 pct = int(w.get("percent_used", 0))
                 resets = w.get("resets_at", "") or ""
                 if resets:
-                    resets = resets[:16]
+                    resets = format_reset_display(resets)
 
                 # Colour the usage cell.
                 if pct >= 95:

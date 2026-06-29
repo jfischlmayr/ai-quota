@@ -3,9 +3,21 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from typing import Any
 
 log = logging.getLogger(__name__)
+
+
+def format_reset_display(iso: str | None) -> str:
+    """Render an ISO reset timestamp as a short 'Jul 1, 16:00' label (no seconds)."""
+    if not iso:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return iso[:16]  # Fallback: trim to YYYY-MM-DDTHH:MM.
+    return f"{dt.strftime('%b')} {dt.day}, {dt:%H:%M}"
 
 # Provider abbreviations for compact display.
 _PROVIDER_ABBREV: dict[str, str] = {
@@ -98,7 +110,7 @@ def _tooltip_text(state: dict[str, Any], provider: str | None = None) -> str:
                 w = windows[wkey]
                 pct = int(w.get("percent_used", 0))
                 label = w.get("label", wkey)
-                resets = w.get("resets_at", "")
+                resets = format_reset_display(w.get("resets_at", ""))
                 reset_suffix = f" (resets {resets})" if resets else ""
                 lines.append(f"  {label}: {pct}%{reset_suffix}")
 

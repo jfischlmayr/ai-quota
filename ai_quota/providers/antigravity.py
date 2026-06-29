@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import datetime, timedelta
 
 from ai_quota.config import AccountConfig
 from ai_quota.providers.base import (
@@ -39,8 +40,26 @@ _LIMITS: list[tuple[re.Pattern[str], str, str]] = [
 ]
 
 
+# Relative duration tokens in "Refreshes in 122h 36m" / "4h 40m" / "37m" / "2d 3h".
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhm])", re.IGNORECASE)
+
+
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def _parse_refresh_delta(text: str, *, now: datetime | None = None) -> datetime | None:
+    """Convert Antigravity's relative 'refreshes in 122h 36m' into an absolute time."""
+    tokens = _DURATION_TOKEN_RE.findall(text)
+    if not tokens:
+        return None
+    unit_seconds = {"d": 86400, "h": 3600, "m": 60}
+    total = sum(int(value) * unit_seconds[unit.lower()] for value, unit in tokens)
+    if total <= 0:
+        return None
+    # Source granularity is minutes; drop spurious sub-minute precision.
+    reset = (now or datetime.now()) + timedelta(seconds=total)
+    return reset.replace(second=0, microsecond=0)
 
 
 def _parse_usage_panel(text: str) -> list[QuotaWindow]:
@@ -85,6 +104,7 @@ def _parse_usage_panel(text: str) -> list[QuotaWindow]:
                     key=f"{group_key}-{suffix}",
                     label=f"{group_label} {hsuffix} limit",
                     percent_used=percent_used,
+                    resets_at=_parse_refresh_delta(reset_raw) if reset_raw else None,
                     raw_text=(f"refreshes in {reset_raw}" if reset_raw else line.strip()),
                 )
             )

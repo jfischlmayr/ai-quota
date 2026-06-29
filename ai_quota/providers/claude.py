@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from ai_quota.config import AccountConfig
 from ai_quota.providers.base import (
@@ -117,8 +117,41 @@ def _parse_usage_tab(text: str) -> list[QuotaWindow]:
     return windows
 
 
-def _try_parse_reset(text: str) -> datetime | None:
-    """Best-effort parse of the reset time string."""
+# Trailing "(Europe/Vienna)" timezone annotation Claude appends to reset times.
+_TZ_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+# "4pm", "4:30pm", "9 pm" -> 12h clock with am/pm.
+_CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*([ap]m)$", re.IGNORECASE)
+# "Jul 1, 4pm" / "July 1 4:30pm" -> month name, day, clock (no year).
+_MONTH_DAY_TIME_RE = re.compile(r"^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(.+)$")
+# "in ~3h" / "in 3 hours".
+_REL_HOURS_RE = re.compile(r"^in\s+~?\s*(\d+)\s*h", re.IGNORECASE)
+
+
+def _parse_clock(text: str) -> tuple[int, int] | None:
+    """Parse a 12h clock like '4pm' or '4:30pm' into (hour24, minute)."""
+    m = _CLOCK_RE.match(text.strip())
+    if not m:
+        return None
+    hour = int(m.group(1)) % 12
+    if m.group(3).lower() == "pm":
+        hour += 12
+    return hour, int(m.group(2) or 0)
+
+
+def _try_parse_reset(text: str, *, now: datetime | None = None) -> datetime | None:
+    """Best-effort parse of the reset time string.
+
+    Handles Claude's current /usage formats -- "Jul 1, 4pm (Europe/Vienna)"
+    (weekly) and "9pm (Europe/Vienna)" (session) -- as well as the older ISO
+    formats and relative "in ~3h" hints. Returns a naive local datetime.
+    """
+    now = now or datetime.now()
+    # Drop the trailing "(Timezone)" annotation; we store naive local times.
+    raw = _TZ_PAREN_RE.sub("", text).strip()
+    if not raw:
+        return None
+
+    # 1. Explicit/ISO formats (back-compat with older Claude output).
     for fmt in (
         "%Y-%m-%d %H:%M",
         "%Y-%m-%d",
@@ -126,11 +159,47 @@ def _try_parse_reset(text: str) -> datetime | None:
         "%b %d %Y",
     ):
         try:
-            return datetime.strptime(text.strip(), fmt)
+            return datetime.strptime(raw, fmt)
         except ValueError:
             continue
-    # Try to find an ISO-ish date inside the text.
-    m = re.search(r"\d{4}-\d{2}-\d{2}", text)
+
+    # 2. "Jul 1, 4pm" -- month + day + clock, no year. Infer the nearest year.
+    md = _MONTH_DAY_TIME_RE.match(raw)
+    if md:
+        clock = _parse_clock(md.group(3))
+        if clock is not None:
+            month = None
+            for mon_fmt, token in (("%b", md.group(1)[:3]), ("%B", md.group(1))):
+                try:
+                    month = datetime.strptime(token, mon_fmt).month
+                    break
+                except ValueError:
+                    continue
+            if month is not None:
+                try:
+                    dt = datetime(now.year, month, int(md.group(2)), clock[0], clock[1])
+                except ValueError:
+                    return None
+                # Year boundary: a date well in the past means next year's reset.
+                if dt < now - timedelta(days=1):
+                    dt = dt.replace(year=now.year + 1)
+                return dt
+
+    # 3. Time-only "9pm" -- today, or tomorrow if that time already passed.
+    clock = _parse_clock(raw)
+    if clock is not None:
+        dt = now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
+        if dt <= now:
+            dt += timedelta(days=1)
+        return dt
+
+    # 4. Relative "in ~3h".
+    rel = _REL_HOURS_RE.match(raw)
+    if rel:
+        return now + timedelta(hours=int(rel.group(1)))
+
+    # 5. Last resort: an ISO date embedded anywhere in the text.
+    m = re.search(r"\d{4}-\d{2}-\d{2}", raw)
     if m:
         try:
             return datetime.strptime(m.group(0), "%Y-%m-%d")

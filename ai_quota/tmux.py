@@ -14,6 +14,11 @@ from ai_quota.providers.base import ALLOWED_NAV_KEYS, ALLOWED_SLASH_COMMANDS
 log = logging.getLogger(__name__)
 
 _TMUX_BIN = "tmux"
+# Dedicated tmux server socket so ai-quota's scrape sessions are isolated from
+# the user's default tmux server. If another tool restarts or replaces that
+# server (some terminal/session managers own and recreate the default socket),
+# our long-lived daemon's sessions would otherwise be desynced.
+_SOCKET_NAME = "ai-quota"
 _DEFAULT_WIDTH = 220
 _DEFAULT_HEIGHT = 60
 
@@ -29,7 +34,7 @@ class TmuxTimeout(TmuxError):
 def _run(
     *args: str, timeout: float = 10, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    cmd = [_TMUX_BIN, *args]
+    cmd = [_TMUX_BIN, "-L", _SOCKET_NAME, *args]
     log.debug("tmux cmd=%s", cmd)
     return subprocess.run(
         cmd,
