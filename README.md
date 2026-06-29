@@ -1,6 +1,6 @@
 # ai-quota
 
-Self-hosted, ban-safe Linux desktop panel for monitoring AI subscription quotas across Claude Code, Codex CLI, and Gemini CLI.
+Self-hosted, ban-safe Linux desktop panel for monitoring AI subscription quotas across Claude Code, Codex CLI, Gemini CLI, and Antigravity.
 
 Uses the **TUI-scrape pattern**: drives each official CLI in a detached tmux session, reads its rendered status display. Consumes zero quota and never touches unsanctioned endpoints.
 
@@ -8,14 +8,14 @@ Uses the **TUI-scrape pattern**: drives each official CLI in a detached tmux ses
 
 - Python 3.11+
 - tmux
-- One or more of: `claude` (Claude Code CLI), `codex` (Codex CLI), `gemini` (Gemini CLI)
+- One or more of: `claude` (Claude Code CLI), `codex` (Codex CLI), `gemini` (Gemini CLI), `agy` (Antigravity CLI)
 
 No third-party Python packages required for v1.
 
 ## Install
 
 ```bash
-git clone https://github.com/ai-quota/ai-quota.git
+git clone https://github.com/jfischlmayr/ai-quota.git
 cd ai-quota
 pip install -e .
 ```
@@ -144,6 +144,17 @@ enabled = false
 interval_minutes = 10
 accounts = [{ name = "default", plan = "ai-pro" }]
 
+[providers.antigravity]
+enabled = true
+interval_minutes = 15
+accounts = [{ name = "default" }]
+
+# Optional built-in web dashboard (gauges + history charts) served locally.
+[web]
+enabled = true
+host = "127.0.0.1"
+port = 7865
+
 [alerts]
 enabled = true
 notify_command = "notify-send 'AI Quota' '{title}' '{body}'"
@@ -180,15 +191,17 @@ This tool is designed to be ban-safe:
 ```
 Daemon (polls every 5-10 min)
 ├── Scheduler (jitter, locking, cap enforcement)
-│   ├── Claude provider (tmux → /status → parse)
-│   ├── Codex provider  (tmux → /status → parse)
-│   └── Gemini provider (tmux → /stats model → parse)
+│   ├── Claude provider      (tmux → /usage → parse)
+│   ├── Codex provider       (tmux → /status → parse)
+│   ├── Gemini provider      (tmux → /stats model → parse)
+│   └── Antigravity provider (tmux → /usage → parse)
 ├── Storage (SQLite history + atomic state.json)
 ├── Events (reset/limit/threshold detection)
 └── Alerts (desktop notifications)
 
 Panel scripts read state.json only (never trigger scrapes)
 CLI reads state.json or queries SQLite for reports
+Web dashboard (optional) serves gauges + history from state.json/SQLite
 ```
 
 ## Known limitations

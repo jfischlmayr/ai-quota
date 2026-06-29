@@ -1,6 +1,6 @@
 [Unit]
 Description=AI Quota Monitor
-Documentation=https://github.com/ai-quota/ai-quota
+Documentation=https://github.com/jfischlmayr/ai-quota
 After=network.target
 
 [Service]

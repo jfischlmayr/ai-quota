@@ -9,7 +9,7 @@ description = "Self-hosted AI subscription quota monitor for Linux"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-authors = [{ name = "ai-quota contributors" }]
+authors = [{ name = "Jan Fischlmayr" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -20,6 +20,11 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: System :: Monitoring",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jfischlmayr/ai-quota"
+Repository = "https://github.com/jfischlmayr/ai-quota"
+Issues = "https://github.com/jfischlmayr/ai-quota/issues"
 
 [project.scripts]
 ai-quota = "ai_quota.__main__:main"
