@@ -69,6 +69,47 @@ def test_claude_parse_resets_at(claude_fixture_text: str) -> None:
     assert by_key["week-sonnet"].resets_at.day == 23
 
 
+# ── Claude: new /usage layout with per-model weekly breakdown ──────────
+# Claude Code's /usage panel now lists per-model weekly sub-limits (e.g.
+# "Current week (Fable)") under a "What's contributing to your limits usage?"
+# section, in addition to the aggregate "Current week (all models)" total.
+# The per-model lines must NOT be classified as the canonical "week" window
+# (they were clobbering the real weekly value with a 0% per-model reading).
+
+
+@pytest.fixture()
+def claude_permodel_text() -> str:
+    return (FIXTURES / "claude_usage_tab_permodel.txt").read_text()
+
+
+def test_claude_permodel_week_is_all_models(claude_permodel_text: str) -> None:
+    windows = _parse_usage_tab(claude_permodel_text)
+    by_key = {w.key: w for w in windows}
+    assert "week" in by_key
+    # The aggregate "all models" total wins the "week" key, NOT the 0% Fable line.
+    assert by_key["week"].label == "Current week (all models)"
+    assert by_key["week"].percent_used == 8
+
+
+def test_claude_permodel_week_keeps_reset(claude_permodel_text: str) -> None:
+    windows = _parse_usage_tab(claude_permodel_text)
+    by_key = {w.key: w for w in windows}
+    assert by_key["week"].resets_at is not None
+    assert by_key["week"].resets_at.month == 7
+    assert by_key["week"].resets_at.day == 8
+
+
+def test_claude_permodel_dropped_not_week(claude_permodel_text: str) -> None:
+    windows = _parse_usage_tab(claude_permodel_text)
+    # No window carries the per-model breakdown under the canonical "week" key.
+    assert not any(
+        w.key == "week" and w.label == "Current week (Fable)" for w in windows
+    )
+    # Session still parses correctly alongside.
+    by_key = {w.key: w for w in windows}
+    assert by_key["session"].percent_used == 38
+
+
 def test_claude_parse_reset_current_formats() -> None:
     """Claude's current /usage reset strings (month+clock, time-only, tz suffix)."""
     now = datetime(2026, 6, 29, 12, 0)

@@ -29,6 +29,20 @@ FIELD_KEYS: dict[str, list[str]] = {
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 
+def _is_per_model_week(label: str) -> bool:
+    """True for a per-model weekly breakdown line like "Current week (Fable)".
+
+    Claude's /usage now lists per-model weekly sub-limits (e.g. "(Fable)",
+    "(Opus)") under "What's contributing to your limits usage?" alongside the
+    aggregate "Current week (all models)" total. Only the aggregate is the
+    canonical weekly window; per-model lines must not be classified as "week"
+    (they would clobber the real value with a low per-model reading). The Sonnet
+    breakdown has its own "week-sonnet" key and is handled before this.
+    """
+    lower = label.lower()
+    return "current week (" in lower and "all" not in lower and "sonnet" not in lower
+
+
 def _classify_label(label: str) -> str | None:
     """Return the canonical key for a label line, or None."""
     lower = label.lower()
@@ -41,6 +55,10 @@ def _classify_label(label: str) -> str | None:
                     continue
                 # Guard: "Weekly Sonnet" / "Sonnet only" must not also match "week".
                 if key == "week" and ("sonnet" in lower) and ("all" not in lower) and ("opus" not in lower):
+                    continue
+                # Guard: a per-model weekly breakdown ("Current week (Fable)") must
+                # not clobber the aggregate "Current week (all models)" total.
+                if key == "week" and _is_per_model_week(label):
                     continue
                 return key
     return None
@@ -88,7 +106,12 @@ def _parse_usage_tab(text: str) -> list[QuotaWindow]:
 
             key = _classify_label(label_line)
             if key is None:
-                log.warning("Could not classify label %r, skipping", label_line)
+                # Per-model weekly breakdown lines are expected and intentionally
+                # dropped; only genuinely unknown labels warrant a warning.
+                if _is_per_model_week(label_line):
+                    log.debug("skipping per-model weekly breakdown %r", label_line)
+                else:
+                    log.warning("Could not classify label %r, skipping", label_line)
                 i += 1
                 continue
 
