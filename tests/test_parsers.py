@@ -11,7 +11,7 @@ import pytest
 from datetime import datetime
 
 from ai_quota.panel import format_reset_display
-from ai_quota.providers.antigravity import _parse_refresh_delta
+from ai_quota.providers.antigravity import _parse_refresh_delta, _parse_usage_panel
 from ai_quota.providers.claude import _parse_usage_tab, _try_parse_reset
 from ai_quota.providers.codex import _parse_status as codex_parse_status
 from ai_quota.providers.gemini import _parse_stats as gemini_parse_stats
@@ -114,6 +114,49 @@ def test_antigravity_refresh_delta() -> None:
     assert _parse_refresh_delta("2d 3h", now=now) == datetime(2026, 7, 2, 0, 0)
     assert _parse_refresh_delta("", now=now) is None
     assert _parse_refresh_delta("soon", now=now) is None
+
+
+# Realistic agy `/usage` "Models & Quota" panel: the shown percentage is REMAINING,
+# and the Claude/GPT 5h row is disabled after hitting the weekly limit.
+_AGY_PANEL = """\
+  Models & Quota
+
+  GEMINI MODELS
+    Weekly Limit
+      72% remaining · Refreshes in 122h 36m
+    Five Hour Limit
+      45% remaining · Refreshes in 4h 40m
+
+  CLAUDE AND GPT MODELS
+    Weekly Limit
+      10% remaining · Refreshes in 90h 12m
+    Five Hour Limit
+      Disabled: hit your weekly limit
+"""
+
+
+def test_antigravity_percent_used_is_100_minus_remaining() -> None:
+    """The panel shows % REMAINING; stored percent_used must be 100 - remaining."""
+    windows = _parse_usage_panel(_AGY_PANEL)
+    by_key = {w.key: w for w in windows}
+
+    # Two independent remaining values must invert correctly.
+    assert by_key["gemini-weekly"].percent_used == 28  # 72% remaining
+    assert by_key["gemini-5h"].percent_used == 55  # 45% remaining
+    assert by_key["claude-gpt-weekly"].percent_used == 90  # 10% remaining
+
+
+def test_antigravity_weekly_limit_hit_counts_as_full() -> None:
+    """A 'Disabled: hit your weekly limit' 5h row means fully used (100%)."""
+    windows = _parse_usage_panel(_AGY_PANEL)
+    by_key = {w.key: w for w in windows}
+    assert by_key["claude-gpt-5h"].percent_used == 100
+
+
+def test_antigravity_panel_all_keys() -> None:
+    windows = _parse_usage_panel(_AGY_PANEL)
+    keys = {w.key for w in windows}
+    assert keys == {"gemini-weekly", "gemini-5h", "claude-gpt-weekly", "claude-gpt-5h"}
 
 
 # ── Codex ───────────────────────────────────────────────────────────
