@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 
 from ai_quota.config import AccountConfig
 from ai_quota.providers.base import (
@@ -47,9 +48,21 @@ _BAR_RE = re.compile(r"^[\s│╭╮╰╯─┌┐└┘├┤┬┴┼█░�
 # Model sub-section header, e.g. "GPT-5.3-Codex-Spark limit:"
 _MODEL_HEADER_RE = re.compile(r"^(.+?)\s+limit:\s*$", re.IGNORECASE)
 
+# Box-drawing borders wrapping every line in codex-cli >=0.142 /status output,
+# e.g. "│  5h limit:  [bar] 78% left  │". Stripped before parsing so the trailing
+# border doesn't defeat model-header / reset matching (which anchor on end-of-line).
+_LEFT_BORDER_RE = re.compile(r"^\s*[│|]\s?")
+_RIGHT_BORDER_RE = re.compile(r"\s*[│|]\s*$")
+
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def _strip_border(line: str) -> str:
+    line = _LEFT_BORDER_RE.sub("", line)
+    line = _RIGHT_BORDER_RE.sub("", line)
+    return line
 
 
 def _slugify_model(model: str) -> str:
@@ -74,10 +87,10 @@ def _classify_label(label: str, model_section: str | None = None) -> str | None:
 def _parse_status(text: str) -> list[QuotaWindow] | None:
     """Parse Codex /status output.  Returns None if status looks unloaded."""
     text = _strip_ansi(text)
-    lines = text.splitlines()
+    lines = [_strip_border(line) for line in text.splitlines()]
     windows: list[QuotaWindow] = []
 
-    pct_matches = list(_PCT_RE.finditer(text))
+    pct_matches = list(_PCT_RE.finditer("\n".join(lines)))
     if not pct_matches:
         for line in lines:
             stripped = line.strip()
@@ -165,6 +178,23 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
 
 
 def _try_parse_reset(text: str) -> datetime | None:
+    text = text.strip()
+
+    # Time-only "HH:MM" (5h window) — no date given, so resolve to the next
+    # occurrence of that wall-clock time.
+    m_time = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    if m_time:
+        now = datetime.now()
+        reset = now.replace(
+            hour=int(m_time.group(1)),
+            minute=int(m_time.group(2)),
+            second=0,
+            microsecond=0,
+        )
+        if reset <= now:
+            reset += timedelta(days=1)
+        return reset
+
     # "HH:MM on DD Mon" — e.g. "04:13 on 19 May"
     m = re.match(r"(\d{1,2}:\d{2})\s+on\s+(\d{1,2})\s+(\w+)", text)
     if m:
@@ -229,24 +259,35 @@ class CodexProvider:
                 sess.send_key("Enter")
                 sess.wait_for(r"[>❯›]", timeout=timeout)
 
-            # 3. Send /status.
+            # 3. Send /status and submit.  Codex's slash-command autocomplete
+            #    pops up on "/" and swallows the first Enter (it accepts the
+            #    highlighted completion into the composer instead of submitting),
+            #    so submitting needs a second Enter.  We retry Enter until the
+            #    status panel renders rather than assuming a fixed key count,
+            #    which keeps working across codex-cli TUI tweaks.
             log.debug("codex: sending /status")
             sess.send_text("/status")
-            sess.send_key("Enter")
+            time.sleep(1.0)  # let the autocomplete popup settle
 
-            # 4. Wait for status data to appear.
-            log.debug("codex: waiting for status panel")
-            try:
-                sess.wait_for(
-                    r"requests|usage|limit|%\s*(?:used|left)",
-                    timeout=min(timeout, 30),
-                )
-            except TmuxTimeout:
+            panel_re = r"requests|usage|limit|%\s*(?:used|left)"
+            final_capture: str | None = None
+            for attempt in range(4):
+                sess.send_key("Enter")
+                try:
+                    final_capture = sess.wait_for(
+                        panel_re, timeout=min(timeout, 8)
+                    )
+                    break
+                except TmuxTimeout:
+                    log.info(
+                        "codex: status panel not up after Enter #%d, retrying",
+                        attempt + 1,
+                    )
+
+            if final_capture is None:
                 log.warning("codex: status panel never appeared")
                 return ScrapeErr("codex-status-not-loaded")
 
-            # 5. Capture and parse.
-            final_capture = sess.capture()
             log.debug("codex: captured %d chars", len(final_capture))
 
             windows = _parse_status(final_capture)

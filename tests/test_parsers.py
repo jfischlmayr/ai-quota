@@ -256,6 +256,53 @@ def test_codex_parse_resets_at(codex_fixture_text: str) -> None:
     assert by_key["week"].resets_at.day == 24
 
 
+# ── Codex (boxed /status — real codex-cli 0.142.5 format) ────────────
+
+
+@pytest.fixture()
+def codex_boxed_text() -> str:
+    return (FIXTURES / "codex_status_boxed.txt").read_text()
+
+
+def test_codex_boxed_parse_account_limits(codex_boxed_text: str) -> None:
+    """Account-level 5h/week must survive the box borders (│) around each line."""
+    windows = codex_parse_status(codex_boxed_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert by_key["5h"].percent_used == 22  # 78% left
+    assert by_key["week"].percent_used == 71  # 29% left
+
+
+def test_codex_boxed_model_subsection_not_clobbered(codex_boxed_text: str) -> None:
+    """Boxed model header must still be detected so sub-limits get a suffixed key
+    and do NOT overwrite the account-level 5h/week windows."""
+    windows = codex_parse_status(codex_boxed_text)
+    assert windows is not None
+    keys = {w.key for w in windows}
+    assert keys == {
+        "5h",
+        "week",
+        "5h-gpt-5-3-codex-spark",
+        "week-gpt-5-3-codex-spark",
+    }
+    by_key = {w.key: w for w in windows}
+    assert by_key["5h-gpt-5-3-codex-spark"].percent_used == 0  # 100% left
+    assert by_key["week-gpt-5-3-codex-spark"].percent_used == 5  # 95% left
+
+
+def test_codex_boxed_time_only_reset(codex_boxed_text: str) -> None:
+    """5h reset '(resets 18:56)' has no date — should resolve to a real timestamp."""
+    windows = codex_parse_status(codex_boxed_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert by_key["5h"].resets_at is not None
+    assert by_key["5h"].resets_at.hour == 18
+    assert by_key["5h"].resets_at.minute == 56
+    # Weekly still uses the 'HH:MM on DD Mon' form.
+    assert by_key["week"].resets_at is not None
+    assert by_key["week"].resets_at.day == 7
+
+
 # ── Gemini ──────────────────────────────────────────────────────────
 
 

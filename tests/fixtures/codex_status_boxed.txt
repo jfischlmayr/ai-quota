@@ -1,0 +1,20 @@
+╭───────────────────────────────────────────────────────────────────────────────────────╮
+│  >_ OpenAI Codex (v0.142.5)                                                           │
+│                                                                                       │
+│ Visit https://chatgpt.com/codex/settings/usage for up-to-date                         │
+│ information on rate limits and credits                                                │
+│                                                                                       │
+│  Model:                       gpt-5.5 (reasoning medium, summaries auto)              │
+│  Directory:                   ~/repos/ai-quota                                        │
+│  Permissions:                 Workspace (Ask for approval)                            │
+│  Agents.md:                   <none>                                                  │
+│  Account:                     user@example.com (Pro)                                  │
+│  Collaboration mode:          Default                                                 │
+│  Session:                     019f2dff-db61-7d01-9146-4b14b25a2f21                    │
+│                                                                                       │
+│  5h limit:                    [████████████████░░░░] 78% left (resets 18:56)          │
+│  Weekly limit:                [██████░░░░░░░░░░░░░░] 29% left (resets 03:57 on 7 Jul) │
+│  GPT-5.3-Codex-Spark limit:                                                           │
+│  5h limit:                    [████████████████████] 100% left (resets 23:39)         │
+│  Weekly limit:                [███████████████████░] 95% left (resets 13:45 on 7 Jul) │
+╰───────────────────────────────────────────────────────────────────────────────────────╯
