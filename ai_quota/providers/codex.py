@@ -290,7 +290,15 @@ class CodexProvider:
 
             log.debug("codex: captured %d chars", len(final_capture))
 
+            # The panel frame renders immediately but the limit values load
+            # asynchronously (dashes first) — re-capture until they populate
+            # instead of failing on the first dash-only snapshot.
             windows = _parse_status(final_capture)
+            values_deadline = time.monotonic() + min(timeout, 15)
+            while windows is None and time.monotonic() < values_deadline:
+                time.sleep(1.0)
+                final_capture = sess.capture()
+                windows = _parse_status(final_capture)
 
             if windows is None:
                 log.warning("codex: status not loaded (dashes or empty)")
