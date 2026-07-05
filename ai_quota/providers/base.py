@@ -41,6 +41,13 @@ class QuotaWindow:
 @dataclass(frozen=True)
 class ScrapeOk:
     windows: list[QuotaWindow]
+    # Where the values came from: "scrape" (tmux TUI capture) or "jsonl"
+    # (codex rollout session files). Consumers may merge instead of replace
+    # state windows for partial sources (see storage.apply_result_to_state).
+    source: str = "scrape"
+    # Sample time of the underlying data (e.g. the rollout-line timestamp).
+    # None means "as fresh as the capture itself".
+    fetched_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -48,7 +55,14 @@ class ScrapeErr:
     reason: str
 
 
-ScrapeResult = ScrapeOk | ScrapeErr
+@dataclass(frozen=True)
+class ScrapeSkip:
+    """Provider decided nothing needs doing this cycle (not an error)."""
+
+    reason: str
+
+
+ScrapeResult = ScrapeOk | ScrapeErr | ScrapeSkip
 
 ALLOWED_SLASH_COMMANDS = frozenset({"/status", "/stats", "/stats model", "/usage"})
 ALLOWED_NAV_KEYS = frozenset({"Enter", "Right", "Left", "Up", "Down", "Tab", "Escape", "BSpace"})

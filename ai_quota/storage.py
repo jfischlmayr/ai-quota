@@ -67,6 +67,65 @@ def _parse_iso(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
+def apply_result_to_state(
+    state: dict[str, Any],
+    provider: str,
+    account: str,
+    result: Any,  # ScrapeOk (duck-typed: .windows, .source, .fetched_at)
+    captured_at: datetime,
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Apply a successful scrape result to the state dict (in place).
+
+    Window-update semantics depend on the result source:
+
+    - "scrape" (full tmux /status capture): REPLACE the windows dict — the
+      capture is authoritative and stale keys must not linger.
+    - "jsonl" (codex rollout files): MERGE per key. The rollout files only
+      carry the base 5h/week windows, never the Spark sublimits
+      (5h-gpt-5-3-codex-spark / week-...), which come from the scrape alone.
+      Merging carries the last scraped Spark values forward so the plasmoid
+      keeps showing them.
+
+    ``events=None`` leaves last_events untouched; a list (even empty)
+    overwrites it.
+    """
+    providers_state = state.setdefault("providers", {})
+    provider_state = providers_state.setdefault(provider, {})
+    accounts_state = provider_state.setdefault("accounts", {})
+    account_state = accounts_state.setdefault(account, {})
+
+    source = getattr(result, "source", "scrape")
+    windows_state: dict[str, Any] = (
+        dict(account_state.get("windows") or {}) if source == "jsonl" else {}
+    )
+    for w in result.windows:
+        windows_state[w.key] = {
+            "label": w.label,
+            "percent_used": w.percent_used,
+            "resets_at": w.resets_at.isoformat() if w.resets_at else None,
+        }
+
+    account_state["windows"] = windows_state
+    account_state["last_scrape"] = captured_at.isoformat()
+    account_state["source"] = source
+    fetched_at = getattr(result, "fetched_at", None) or captured_at
+    account_state["fetched_at"] = fetched_at.isoformat()
+
+    if events is not None:
+        account_state["last_events"] = [
+            {
+                "event_type": e["event_type"],
+                "window_key": e["window_key"],
+                "occurred_at": e["occurred_at"],
+            }
+            for e in events
+        ]
+
+    state["updated_at"] = captured_at.isoformat()
+    return state
+
+
 class Storage:
     """Persistent storage backed by SQLite and an atomic JSON state file."""
 

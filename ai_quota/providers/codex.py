@@ -1,22 +1,57 @@
-"""Codex CLI provider -- scrapes /status via tmux."""
+"""Codex CLI provider -- local rollout-JSONL primary, tmux /status scrape fallback.
+
+Every codex session appends ``rate_limits`` events to
+``$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`` — a purely local file, no
+network involved. Per 15-min daemon cycle :func:`decide_source` picks one of:
+
+1. **jsonl** — newest rollout ``rate_limits`` line is < 60 min old: use it,
+   no tmux launch.
+2. **scrape (post-reset)** — a known 5h/week ``resets_at`` lies in the past,
+   now >= resets_at + 30 min, and no data (jsonl or scrape) newer than that
+   reset exists: one tmux scrape so the display shows the real post-reset
+   values (the account is shared with a colleague).
+3. **scrape (idle)** — jsonl data is > 60 min old and the last tmux scrape is
+   > 60 min ago: scrape (effectively max 1x/hour while codex is idle).
+4. **skip** — otherwise do nothing; the last values stay and the cycle is NOT
+   counted as a failure.
+
+The Spark sublimits (``5h-gpt-5-3-codex-spark`` / ``week-...``) only exist in
+the /status scrape. JSONL results therefore MERGE into state.json instead of
+replacing it (see storage.apply_result_to_state) so those keys survive.
+
+The time of the last real tmux scrape is persisted in a marker file in the
+state dir (state.json's ``last_scrape`` is bumped by jsonl updates too, so it
+can no longer serve that purpose).
+"""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
-from ai_quota.config import AccountConfig
+from ai_quota.config import DEFAULT_STATE_DIR, DEFAULT_STATE_JSON, AccountConfig
 from ai_quota.providers.base import (
     Account,
     QuotaWindow,
     ScrapeErr,
     ScrapeOk,
     ScrapeResult,
+    ScrapeSkip,
 )
 from ai_quota.tmux import TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
+
+# Decision thresholds (see module docstring / decide_source).
+JSONL_FRESH_SEC = 60 * 60
+TMUX_IDLE_SEC = 60 * 60
+POST_RESET_GRACE_SEC = 30 * 60
+ROLLOUT_MAX_FILES = 5
 
 FIELD_KEYS: dict[str, list[str]] = {
     "5h": ["5h", "5-hour", "5 hour", "5-Hour"],
@@ -224,11 +259,194 @@ def _try_parse_reset(text: str) -> datetime | None:
     return None
 
 
+# ------------------------------------------------------------------
+# Primary source: rate_limits lines from rollout-*.jsonl session files
+# ------------------------------------------------------------------
+
+
+def _unix_to_local_naive(ts: Any) -> datetime | None:
+    """Unix timestamp -> naive local datetime (state.json's historic format)."""
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _unix_to_utc(ts: Any) -> datetime | None:
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_session_rate_limits(
+    rate_limits: dict[str, Any], *, now: datetime | None = None
+) -> list[QuotaWindow]:
+    """Map a rollout-file rate_limits payload (snake_case) onto 5h/week windows.
+
+    The sample is as old as the last codex session activity. If a window's
+    resets_at already lies in the past, the window has reset since the sample
+    was written: report 0 % with no reset time and mark it derived (raw_text).
+    """
+    now = now or datetime.now()
+    prim = rate_limits.get("primary") or {}
+    if prim.get("used_percent") is None:
+        raise ValueError("missing rate_limits.primary.used_percent")
+
+    windows: list[QuotaWindow] = []
+    for part, key, label in (
+        (prim, "5h", "5h limit"),
+        (rate_limits.get("secondary") or {}, "week", "Weekly limit"),
+    ):
+        pct_raw = part.get("used_percent")
+        if pct_raw is None:
+            continue
+        percent = int(round(float(pct_raw)))
+        resets_at = _unix_to_local_naive(part.get("resets_at"))
+        raw = f"jsonl:{key}"
+        if resets_at is not None and resets_at <= now:
+            percent = 0
+            resets_at = None
+            raw = f"jsonl:{key} derived-reset (window reset after last session sample)"
+        windows.append(
+            QuotaWindow(
+                key=key,
+                label=label,
+                percent_used=percent,
+                resets_at=resets_at,
+                raw_text=raw,
+            )
+        )
+    return windows
+
+
+def _parse_line_timestamp(obj: dict[str, Any]) -> datetime | None:
+    """Rollout-line 'timestamp' (ISO, usually ...Z) -> aware UTC datetime."""
+    raw = obj.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
+def latest_rollout_rate_limits(
+    sessions_dir: Path, max_files: int = ROLLOUT_MAX_FILES
+) -> tuple[dict[str, Any], datetime] | None:
+    """Last rate_limits payload from the newest rollout files (newest first).
+
+    Returns (payload, sample_time_utc). The newest rollout can be a
+    just-started session without a token_count line yet, so up to *max_files*
+    newest files are checked before giving up.
+    """
+    if not sessions_dir.is_dir():
+        return None
+    try:
+        files = sorted(
+            sessions_dir.glob("*/*/*/rollout-*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for path in files[:max_files]:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            rate_limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+            if not isinstance(rate_limits, dict):
+                continue
+            if (rate_limits.get("primary") or {}).get("used_percent") is None:
+                continue
+            ts = _parse_line_timestamp(obj)
+            if ts is None:
+                ts = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            return rate_limits, ts
+    return None
+
+
+# ------------------------------------------------------------------
+# Per-cycle source decision (pure, injectable timestamps)
+# ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SourceDecision:
+    action: str  # "jsonl" | "scrape" | "skip"
+    reason: str
+
+
+def decide_source(
+    *,
+    now: datetime,
+    jsonl_ts: datetime | None,
+    last_tmux_at: datetime | None,
+    known_resets: list[datetime],
+) -> SourceDecision:
+    """Pick the data source for this cycle. All datetimes must be aware UTC.
+
+    Rules (in order, operator-specified):
+    1. jsonl sample < 60 min old       -> use jsonl, no tmux.
+    2. a known resets_at is in the past, now >= resets_at + 30 min, and no
+       data (jsonl or scrape) newer than that reset exists -> one tmux scrape.
+    3. jsonl stale (>= 60 min / absent) AND last tmux scrape >= 60 min ago
+       (or never)                      -> tmux scrape.
+    4. otherwise                       -> skip (keep last values, no error).
+    """
+    if jsonl_ts is not None and (now - jsonl_ts).total_seconds() < JSONL_FRESH_SEC:
+        return SourceDecision("jsonl", "jsonl-fresh")
+
+    data_times = [t for t in (jsonl_ts, last_tmux_at) if t is not None]
+    latest_data = max(data_times) if data_times else None
+    for reset in sorted(known_resets):
+        if reset > now:
+            continue
+        if (now - reset).total_seconds() < POST_RESET_GRACE_SEC:
+            continue
+        if latest_data is not None and latest_data > reset:
+            continue
+        return SourceDecision("scrape", f"post-reset (resets_at={reset.isoformat()})")
+
+    if last_tmux_at is None or (now - last_tmux_at).total_seconds() >= TMUX_IDLE_SEC:
+        return SourceDecision("scrape", "idle-fallback (jsonl stale, tmux due)")
+
+    return SourceDecision("skip", "jsonl stale but tmux scraped recently")
+
+
 class CodexProvider:
     name = "codex"
 
-    def __init__(self, accounts_config: list[AccountConfig]) -> None:
+    def __init__(
+        self,
+        accounts_config: list[AccountConfig],
+        state_dir: Path | None = None,
+        state_json_path: Path | None = None,
+    ) -> None:
         self._accounts_config = accounts_config
+        # Note: load_config never overrides these paths, so the defaults are
+        # exactly what the daemon's Storage uses.
+        self._state_dir = state_dir or DEFAULT_STATE_DIR
+        self._state_json_path = state_json_path or DEFAULT_STATE_JSON
 
     def accounts(self) -> list[Account]:
         return [
@@ -236,16 +454,125 @@ class CodexProvider:
             for ac in self._accounts_config
         ]
 
+    # -- persistence helpers -------------------------------------------------
+
+    def _tmux_marker_path(self, account_name: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", account_name)
+        return self._state_dir / f"codex-last-tmux-scrape-{safe}"
+
+    def _read_tmux_marker(self, account_name: str) -> datetime | None:
+        try:
+            raw = self._tmux_marker_path(account_name).read_text().strip()
+            ts = datetime.fromisoformat(raw)
+        except (OSError, ValueError):
+            return None
+        if ts.tzinfo is None:
+            return None
+        return ts.astimezone(timezone.utc)
+
+    def _write_tmux_marker(self, account_name: str, when: datetime) -> None:
+        try:
+            self._state_dir.mkdir(parents=True, exist_ok=True)
+            self._tmux_marker_path(account_name).write_text(when.isoformat())
+        except OSError as exc:
+            log.warning("codex: could not write tmux marker: %s", exc)
+
+    def _state_resets(self, account_name: str) -> list[datetime]:
+        """Known 5h/week resets_at from state.json (naive local -> aware UTC)."""
+        try:
+            with open(self._state_json_path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            return []
+        windows = (
+            state.get("providers", {})
+            .get(self.name, {})
+            .get("accounts", {})
+            .get(account_name, {})
+            .get("windows", {})
+        )
+        resets: list[datetime] = []
+        for key in ("5h", "week"):
+            raw = (windows.get(key) or {}).get("resets_at")
+            if not raw:
+                continue
+            try:
+                ts = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.astimezone()  # interpret naive as local time
+            resets.append(ts.astimezone(timezone.utc))
+        return resets
+
+    def _load_jsonl(self, account: Account) -> tuple[dict[str, Any], datetime] | None:
+        codex_home = Path(account.env.get("CODEX_HOME") or "~/.codex").expanduser()
+        try:
+            return latest_rollout_rate_limits(codex_home / "sessions")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("codex: jsonl discovery failed (%s)", type(exc).__name__)
+            return None
+
+    # -- scrape entry point ----------------------------------------------------
+
     def scrape(self, account: Account, timeout: int = 90) -> ScrapeResult:
+        now = datetime.now(timezone.utc)
+        jsonl = self._load_jsonl(account)
+        jsonl_ts = jsonl[1] if jsonl else None
+        last_tmux = self._read_tmux_marker(account.name)
+
+        known_resets = self._state_resets(account.name)
+        if jsonl:
+            for part in ("primary", "secondary"):
+                reset = _unix_to_utc((jsonl[0].get(part) or {}).get("resets_at"))
+                if reset is not None:
+                    known_resets.append(reset)
+
+        decision = decide_source(
+            now=now,
+            jsonl_ts=jsonl_ts,
+            last_tmux_at=last_tmux,
+            known_resets=known_resets,
+        )
+        log.info(
+            "codex: source decision account=%s action=%s (%s)",
+            account.name,
+            decision.action,
+            decision.reason,
+        )
+
+        if decision.action == "jsonl":
+            assert jsonl is not None
+            try:
+                windows = parse_session_rate_limits(jsonl[0], now=datetime.now())
+            except ValueError as exc:
+                # Malformed payload despite the discovery pre-check — fall
+                # back to a real scrape rather than reporting nothing.
+                log.warning("codex: jsonl payload unusable (%s), falling back", exc)
+            else:
+                log.info(
+                    "codex: rate limits via rollout jsonl account=%s keys=%s",
+                    account.name,
+                    [w.key for w in windows],
+                )
+                return ScrapeOk(windows, source="jsonl", fetched_at=jsonl_ts)
+
+        if decision.action == "skip":
+            return ScrapeSkip(decision.reason)
+
         log.info("codex: scraping account=%s", account.name)
         try:
-            return self._scrape_inner(account, timeout)
+            result = self._scrape_inner(account, timeout)
         except TmuxTimeout as exc:
             log.error("codex: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("codex: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
+
+        if isinstance(result, ScrapeOk):
+            self._write_tmux_marker(account.name, datetime.now(timezone.utc))
+        return result
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
         with tmux_session("codex", env=account.env) as sess:

@@ -140,25 +140,13 @@ def _update_state_json(
     result: Any,
     captured_at: datetime,
 ) -> None:
-    """Merge new scrape data into state.json (mirrors scheduler logic)."""
+    """Merge new scrape data into state.json (shared logic with the scheduler)."""
+    from ai_quota.storage import apply_result_to_state
+
     state = storage.read_state_json() or {}
-    providers_state = state.setdefault("providers", {})
-    provider_state = providers_state.setdefault(provider_name, {})
-    accounts_state = provider_state.setdefault("accounts", {})
-    account_state = accounts_state.setdefault(account_name, {})
-
-    windows_state: dict[str, Any] = {}
-    for w in result.windows:
-        windows_state[w.key] = {
-            "label": w.label,
-            "percent_used": w.percent_used,
-            "resets_at": w.resets_at.isoformat() if w.resets_at else None,
-        }
-
-    account_state["windows"] = windows_state
-    account_state["last_scrape"] = captured_at.isoformat()
-    account_state["last_events"] = []
-    state["updated_at"] = captured_at.isoformat()
+    apply_result_to_state(
+        state, provider_name, account_name, result, captured_at, events=[]
+    )
     storage.write_state_json(state)
 
 
@@ -318,7 +306,7 @@ def _cmd_default(args: argparse.Namespace, config: Config) -> None:
 
 def _cmd_refresh(args: argparse.Namespace, config: Config) -> None:
     """Force a single scrape, respecting min-interval."""
-    from ai_quota.providers.base import Account, ScrapeErr, ScrapeOk
+    from ai_quota.providers.base import Account, ScrapeErr, ScrapeOk, ScrapeSkip
     from ai_quota.scheduler import _make_provider
 
     storage = _get_storage(config)
@@ -365,7 +353,11 @@ def _cmd_refresh(args: argparse.Namespace, config: Config) -> None:
                 )
                 _update_state_json(storage, pname, acfg.name, result, captured_at)
                 pcts = ", ".join(f"{w.key}={w.percent_used}%" for w in result.windows)
-                print(f" ok ({pcts})")
+                print(f" ok [{result.source}] ({pcts})")
+            elif isinstance(result, ScrapeSkip):
+                # Provider decided nothing needs doing — not an error, no
+                # attempt recorded (rule 4 of the codex source decision).
+                print(f" skipped ({result.reason})")
             elif isinstance(result, ScrapeErr):
                 storage.record_attempt(
                     provider=pname, account=acfg.name,

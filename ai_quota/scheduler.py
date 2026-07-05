@@ -21,8 +21,8 @@ from ai_quota.config import (
 )
 from ai_quota.events import detect_events
 from ai_quota.locks import LockHeld, ProviderLock
-from ai_quota.providers.base import Account, ScrapeErr, ScrapeOk
-from ai_quota.storage import Storage
+from ai_quota.providers.base import Account, ScrapeErr, ScrapeOk, ScrapeSkip
+from ai_quota.storage import Storage, apply_result_to_state
 
 log = logging.getLogger(__name__)
 
@@ -209,7 +209,7 @@ class Scheduler:
         if provider is None:
             return
 
-        result: ScrapeOk | ScrapeErr | None = None
+        result: ScrapeOk | ScrapeErr | ScrapeSkip | None = None
         error_msg: str | None = None
         timed_out = threading.Event()
 
@@ -256,6 +256,18 @@ class Scheduler:
                 duration_ms=duration_ms,
                 success=False,
                 error=error_msg or "no result",
+            )
+            return
+
+        if isinstance(result, ScrapeSkip):
+            # Provider decided nothing needs doing (e.g. codex: jsonl stale
+            # but tmux scraped recently). Not an attempt, not a failure —
+            # last values stay as they are.
+            log.info(
+                "Scrape skipped for %s/%s: %s",
+                provider_name,
+                account.name,
+                result.reason,
             )
             return
 
@@ -339,32 +351,12 @@ class Scheduler:
     ) -> None:
         """Merge new scrape data into the atomic state.json."""
         state = self._storage.read_state_json() or {}
-
-        providers_state = state.setdefault("providers", {})
-        provider_state = providers_state.setdefault(provider_name, {})
-        accounts_state = provider_state.setdefault("accounts", {})
-        account_state = accounts_state.setdefault(account_name, {})
-
-        windows_state: dict[str, Any] = {}
-        for w in result.windows:
-            windows_state[w.key] = {
-                "label": w.label,
-                "percent_used": w.percent_used,
-                "resets_at": w.resets_at.isoformat() if w.resets_at else None,
-            }
-
-        account_state["windows"] = windows_state
-        account_state["last_scrape"] = captured_at.isoformat()
-
-        if events:
-            account_state["last_events"] = [
-                {
-                    "event_type": e["event_type"],
-                    "window_key": e["window_key"],
-                    "occurred_at": e["occurred_at"],
-                }
-                for e in events
-            ]
-
-        state["updated_at"] = captured_at.isoformat()
+        apply_result_to_state(
+            state,
+            provider_name,
+            account_name,
+            result,
+            captured_at,
+            events=events if events else None,
+        )
         self._storage.write_state_json(state)
