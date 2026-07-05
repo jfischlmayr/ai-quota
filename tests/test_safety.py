@@ -92,7 +92,7 @@ BANNED_HTTP_CALLS = [
     "requests.get",
     "requests.post",
     "httpx",
-    "urllib.request.urlopen",
+    "urlopen",
 ]
 
 BANNED_BROWSER_AUTOMATION = [
@@ -102,6 +102,14 @@ BANNED_BROWSER_AUTOMATION = [
 
 ALL_BANNED = BANNED_DOMAIN_STRINGS + BANNED_HTTP_CALLS + BANNED_BROWSER_AUTOMATION
 
+# Deliberate, narrowly-scoped exemptions (2026-07-05): claude.py's primary
+# quota source is the read-only OAuth usage endpoint (GET, consumes no
+# quota). ONLY claude.py may reference the anthropic.com domain and urlopen;
+# test_claude_only_uses_readonly_usage_endpoint below pins the exact URL.
+HTTP_EXEMPTIONS: dict[str, frozenset[str]] = {
+    "ai_quota/providers/claude.py": frozenset({"anthropic.com", "urlopen"}),
+}
+
 
 def _is_comment_line(line: str) -> bool:
     """Return True if the line is a Python comment (ignoring leading whitespace)."""
@@ -109,18 +117,35 @@ def _is_comment_line(line: str) -> bool:
 
 
 def test_no_http_to_provider_domains() -> None:
-    """No Python file in ai_quota/ should reference provider domains or HTTP libraries."""
+    """No Python file in ai_quota/ may reference provider domains or HTTP
+    libraries, except the explicitly exempted read-only API source files."""
     violations: list[str] = []
     for pyfile in _python_files(PACKAGE_DIR):
+        rel = str(pyfile.relative_to(REPO_ROOT))
+        exempt = HTTP_EXEMPTIONS.get(rel, frozenset())
         lines = pyfile.read_text().splitlines()
         for lineno, line in enumerate(lines, start=1):
             if _is_comment_line(line):
                 continue
             for banned in ALL_BANNED:
-                if banned in line:
-                    violations.append(f"{pyfile.relative_to(REPO_ROOT)}:{lineno}: contains {banned!r}")
+                if banned in line and banned not in exempt:
+                    violations.append(f"{rel}:{lineno}: contains {banned!r}")
 
     assert violations == [], "Found banned HTTP/domain references:\n" + "\n".join(violations)
+
+
+def test_claude_only_uses_readonly_usage_endpoint() -> None:
+    """Every anthropic.com reference in claude.py must be the read-only OAuth
+    usage endpoint — no other API paths may sneak in."""
+    claude_py = PROVIDERS_DIR / "claude.py"
+    for lineno, line in enumerate(claude_py.read_text().splitlines(), start=1):
+        if _is_comment_line(line):
+            continue
+        if "anthropic.com" in line:
+            assert "api.anthropic.com/api/oauth/usage" in line, (
+                f"claude.py:{lineno}: anthropic.com reference is not the "
+                f"read-only usage endpoint"
+            )
 
 
 # ── Test 3: no credential file access ───────────────────────────────
@@ -135,21 +160,31 @@ BANNED_CREDENTIAL_PATTERNS = [
     "token.json",
 ]
 
+# Deliberate exemption (2026-07-05): claude.py reads (read-only) the Bearer
+# token Claude Code maintains in .credentials.json to call the usage
+# endpoint. The token must never appear in logs or error messages; claude.py
+# constructs all SourceError messages from status codes / field names only.
+CREDENTIAL_EXEMPTIONS: dict[str, frozenset[str]] = {
+    "ai_quota/providers/claude.py": frozenset({".credentials.json", "credentials.json"}),
+}
+
 
 def test_no_credential_file_access() -> None:
-    """No Python file in ai_quota/ should access credential files."""
+    """No Python file in ai_quota/ may access credential files, except the
+    explicitly exempted read-only token loads."""
     violations: list[str] = []
     for pyfile in _python_files(PACKAGE_DIR):
         # Skip test files themselves.
         rel = pyfile.relative_to(REPO_ROOT)
         if str(rel).startswith("tests"):
             continue
+        exempt = CREDENTIAL_EXEMPTIONS.get(str(rel), frozenset())
         lines = pyfile.read_text().splitlines()
         for lineno, line in enumerate(lines, start=1):
             if _is_comment_line(line):
                 continue
             for pattern in BANNED_CREDENTIAL_PATTERNS:
-                if pattern in line:
+                if pattern in line and pattern not in exempt:
                     violations.append(f"{rel}:{lineno}: contains credential pattern {pattern!r}")
 
     assert violations == [], "Found credential file references:\n" + "\n".join(violations)

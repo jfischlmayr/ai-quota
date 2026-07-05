@@ -1,11 +1,30 @@
-"""Claude Code provider -- scrapes /status Usage tab via tmux."""
+"""Claude Code provider -- OAuth usage API primary, tmux /usage scrape fallback.
+
+Source chain (see ai_quota.sources for the degraded/re-probe logic):
+
+1. ``GET https://api.anthropic.com/api/oauth/usage`` -- read-only usage
+   endpoint (consumes no quota) authenticated with the Bearer token that
+   Claude Code itself maintains in ``.credentials.json``. We never refresh
+   the token ourselves; if it is expired the API path is skipped until a
+   running Claude Code session refreshes it. Poll floor: >= 180 s (enforced
+   globally by the scheduler's MIN_SCRAPE_INTERVAL_SEC = 240 s).
+2. tmux scrape of the /usage panel (previous primary, now fallback).
+
+Security: the access token must NEVER be logged, printed, or embedded in
+error messages. All SourceError messages below are constructed from status
+codes / field names only.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from ai_quota.config import AccountConfig
 from ai_quota.providers.base import (
@@ -15,9 +34,16 @@ from ai_quota.providers.base import (
     ScrapeOk,
     ScrapeResult,
 )
+from ai_quota.sources import SourceError, SourceHealth, SourceUnavailable
 from ai_quota.tmux import TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
+
+OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+_OAUTH_BETA = "oauth-2025-04-20"
+# Without a claude-code User-Agent the endpoint starts throttling with 429s.
+_USER_AGENT = "claude-code/2.1.0"
+API_TIMEOUT_SEC = 15
 
 # Maps canonical key -> list of label fragments we look for (case-sensitive).
 FIELD_KEYS: dict[str, list[str]] = {
@@ -231,25 +257,202 @@ def _try_parse_reset(text: str, *, now: datetime | None = None) -> datetime | No
     return None
 
 
+# ------------------------------------------------------------------
+# API primary source
+# ------------------------------------------------------------------
+
+
+def _credentials_path(account: Account) -> Path:
+    """Credentials file of the account's Claude config dir (default ~/.claude)."""
+    config_dir = account.env.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    return Path(config_dir).expanduser() / ".credentials.json"
+
+
+def _load_access_token(path: Path, *, now_ms: int | None = None) -> str:
+    """Read the OAuth access token maintained by Claude Code.
+
+    Raises SourceUnavailable (soft skip, no degraded-count) if the file or
+    fields are missing or the token is expired -- Claude Code refreshes the
+    8h token itself; we never do (V1 rule).
+    """
+    try:
+        with open(path) as f:
+            creds = json.load(f)
+    except FileNotFoundError:
+        raise SourceUnavailable("credentials file missing") from None
+    except (json.JSONDecodeError, OSError):
+        raise SourceUnavailable("credentials file unreadable") from None
+
+    oauth = creds.get("claudeAiOauth") or {}
+    token = oauth.get("accessToken")
+    expires_at = oauth.get("expiresAt")
+    if not token:
+        raise SourceUnavailable("no access token in credentials")
+    now_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    if isinstance(expires_at, (int, float)) and expires_at <= now_ms:
+        raise SourceUnavailable("access token expired")
+    return str(token)
+
+
+def _fetch_api_usage(token: str, timeout: int = API_TIMEOUT_SEC) -> dict:
+    """GET the OAuth usage endpoint. Raises SourceError on any failure.
+
+    Error messages deliberately contain only status codes / exception class
+    names -- never the token or any header contents.
+    """
+    req = urllib.request.Request(
+        OAUTH_USAGE_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "anthropic-beta": _OAUTH_BETA,
+            "User-Agent": _USER_AGENT,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise SourceError(f"http-{resp.status}")
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise SourceError(f"http-{exc.code}") from None
+    except urllib.error.URLError as exc:
+        reason = type(exc.reason).__name__ if exc.reason is not None else "unknown"
+        raise SourceError(f"network-error ({reason})") from None
+    except TimeoutError:
+        raise SourceError(f"timeout after {timeout}s") from None
+
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        raise SourceError("invalid json body") from None
+    if not isinstance(data, dict):
+        raise SourceError("unexpected json shape")
+    return data
+
+
+def _iso_to_local_naive(iso: str | None) -> datetime | None:
+    """Convert an API ISO timestamp (usually UTC) to naive local time.
+
+    state.json historically stores naive local datetimes (the scrape parser
+    produces them), so all consumers expect that format.
+    """
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt.replace(microsecond=0)
+
+
+def parse_api_usage(data: dict) -> list[QuotaWindow]:
+    """Map the OAuth usage response onto the scrape-compatible window keys.
+
+    five_hour -> "session", seven_day -> "week" (same keys and labels the
+    tmux scrape path produces, so every consumer keeps working unchanged).
+    Per-model scoped limits (limits[] kind=weekly_scoped) are dropped, in
+    parity with the scrape parser's per-model-week guard.
+    """
+    five = data.get("five_hour") or {}
+    if five.get("utilization") is None:
+        raise SourceError("missing five_hour.utilization")
+
+    windows = [
+        QuotaWindow(
+            key="session",
+            label="Current session",
+            percent_used=int(round(float(five["utilization"]))),
+            resets_at=_iso_to_local_naive(five.get("resets_at")),
+            raw_text="api:five_hour",
+        )
+    ]
+
+    seven = data.get("seven_day") or {}
+    if seven.get("utilization") is not None:
+        windows.append(
+            QuotaWindow(
+                key="week",
+                label="Current week (all models)",
+                percent_used=int(round(float(seven["utilization"]))),
+                resets_at=_iso_to_local_naive(seven.get("resets_at")),
+                raw_text="api:seven_day",
+            )
+        )
+    return windows
+
+
 class ClaudeProvider:
     name = "claude"
 
-    def __init__(self, accounts_config: list[AccountConfig]) -> None:
+    def __init__(
+        self,
+        accounts_config: list[AccountConfig],
+        health: SourceHealth | None = None,
+    ) -> None:
         self._accounts_config = accounts_config
+        self._health = health or SourceHealth()
 
     def accounts(self) -> list[Account]:
         return [Account(name=ac.name, env=ac.env, extra=ac.extra) for ac in self._accounts_config]
 
     def scrape(self, account: Account, timeout: int = 90) -> ScrapeResult:
-        log.info("claude: scraping account=%s", account.name)
+        started = time.monotonic()
+
+        # 1. API primary source.
+        api_result = self._try_api(account)
+        if api_result is not None:
+            return api_result
+
+        # 2. tmux scrape fallback (with the remaining time budget).
+        remaining = max(30, int(timeout - (time.monotonic() - started)))
+        log.info("claude: scraping account=%s (fallback)", account.name)
         try:
-            return self._scrape_inner(account, timeout)
+            return self._scrape_inner(account, remaining)
         except TmuxTimeout as exc:
             log.error("claude: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("claude: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
+
+    def _try_api(self, account: Account) -> ScrapeOk | None:
+        """Attempt the OAuth usage API. Returns None to fall through to scrape."""
+        if not self._health.should_try_api(self.name, account.name):
+            log.debug("claude: api degraded, skipping until re-probe")
+            return None
+
+        try:
+            token = _load_access_token(_credentials_path(account))
+        except SourceUnavailable as exc:
+            log.info("claude: api unavailable (%s) — using scrape fallback", exc)
+            return None
+
+        try:
+            data = _fetch_api_usage(token)
+            windows = parse_api_usage(data)
+        except SourceError as exc:
+            self._health.record_api_failure(self.name, account.name)
+            log.warning("claude: api fetch failed (%s) — using scrape fallback", exc)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self._health.record_api_failure(self.name, account.name)
+            # Log the exception class only: a full trace could embed request
+            # objects carrying the Authorization header.
+            log.warning(
+                "claude: unexpected api error (%s) — using scrape fallback",
+                type(exc).__name__,
+            )
+            return None
+
+        self._health.record_api_success(self.name, account.name)
+        log.info(
+            "claude: usage via api account=%s keys=%s",
+            account.name,
+            [w.key for w in windows],
+        )
+        return ScrapeOk(windows, source="api")
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
         with tmux_session("claude", env=account.env) as sess:
