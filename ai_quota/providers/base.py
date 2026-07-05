@@ -41,6 +41,9 @@ class QuotaWindow:
 @dataclass(frozen=True)
 class ScrapeOk:
     windows: list[QuotaWindow]
+    # Which link of the source chain produced the data:
+    # "api" (primary), "jsonl" (codex session-file fallback), "scrape" (tmux).
+    source: str = "scrape"
 
 
 @dataclass(frozen=True)

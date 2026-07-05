@@ -157,6 +157,9 @@ def _update_state_json(
 
     account_state["windows"] = windows_state
     account_state["last_scrape"] = captured_at.isoformat()
+    # Additive source-chain metadata (mirrors scheduler._update_state_json).
+    account_state["source"] = getattr(result, "source", "scrape")
+    account_state["fetched_at"] = captured_at.isoformat()
     account_state["last_events"] = []
     state["updated_at"] = captured_at.isoformat()
     storage.write_state_json(state)

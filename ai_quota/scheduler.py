@@ -22,9 +22,22 @@ from ai_quota.config import (
 from ai_quota.events import detect_events
 from ai_quota.locks import LockHeld, ProviderLock
 from ai_quota.providers.base import Account, ScrapeErr, ScrapeOk
+from ai_quota.sources import SourceHealth
 from ai_quota.storage import Storage
 
 log = logging.getLogger(__name__)
+
+# Providers whose primary data source is an API (cheap, no TUI launch).
+# While their API is healthy they may poll faster than the configured
+# tmux-scrape cadence:
+#   - claude: OAuth usage endpoint; upstream floor is 180 s, our effective
+#     floor is max(MIN_SCRAPE_INTERVAL_SEC=240 s, 5 min) — comfortably above.
+#   - codex: app-server spawn is heavier than an HTTP GET but still cheap;
+#     5 min is fine.
+# Once a provider's API is degraded (see ai_quota.sources) it falls back to
+# the configured interval_minutes (15 min scrape cadence).
+API_SOURCE_PROVIDERS = frozenset({"claude", "codex"})
+API_POLL_INTERVAL_MINUTES = 5
 
 # Provider name -> module attribute path for lazy instantiation.
 _PROVIDER_CLASSES: dict[str, tuple[str, str]] = {
@@ -61,6 +74,7 @@ class Scheduler:
         self._storage = storage
         self._alerts = AlertManager(config.alerts)
         self._stop_event = threading.Event()
+        self._source_health = SourceHealth(config.state_dir / "source_health.json")
 
     # ------------------------------------------------------------------
     # Public API
@@ -84,7 +98,9 @@ class Scheduler:
                 for account_config in provider_config.accounts:
                     if self._stop_event.is_set():
                         break
-                    if not self._should_scrape(provider_name, account_config.name):
+                    if not self._should_scrape(
+                        provider_name, account_config.name, provider_config
+                    ):
                         continue
                     self._run_scrape(provider_name, account_config)
 
@@ -92,10 +108,17 @@ class Scheduler:
             if self._stop_event.is_set():
                 break
 
-            # Pick the shortest configured interval across providers for the
-            # main loop sleep, then add jitter.
+            # Pick the shortest effective interval across providers for the
+            # main loop sleep, then add jitter. API-healthy providers poll at
+            # API_POLL_INTERVAL_MINUTES; everyone else (and degraded APIs)
+            # keeps the configured scrape cadence. Per-provider gating happens
+            # in _should_scrape, so a short sleep never over-polls the others.
             min_interval = min(
-                (pc.interval_minutes for pc in self._config.providers.values() if pc.enabled),
+                (
+                    self._effective_interval_minutes(name, pc)
+                    for name, pc in self._config.providers.items()
+                    if pc.enabled
+                ),
                 default=5,
             )
             delay = self._next_scrape_delay_sec(min_interval)
@@ -113,25 +136,52 @@ class Scheduler:
     # Gating logic
     # ------------------------------------------------------------------
 
-    def _should_scrape(self, provider: str, account: str) -> bool:
-        """Check min-interval, daily cap, and failure backoff."""
-        # 1. Min-interval: skip if last scrape was < MIN_SCRAPE_INTERVAL_SEC ago.
+    def _api_healthy(self, provider: str, account: str) -> bool:
+        """True if this provider polls a healthy API primary source."""
+        return provider in API_SOURCE_PROVIDERS and not self._source_health.is_degraded(
+            provider, account
+        )
+
+    def _effective_interval_minutes(
+        self, provider: str, provider_config: ProviderConfig
+    ) -> int:
+        """Poll interval for a provider: faster while its API source is healthy."""
+        if provider in API_SOURCE_PROVIDERS:
+            for account in provider_config.accounts:
+                if not self._source_health.is_degraded(provider, account.name):
+                    return min(API_POLL_INTERVAL_MINUTES, provider_config.interval_minutes)
+        return provider_config.interval_minutes
+
+    def _should_scrape(
+        self, provider: str, account: str, provider_config: ProviderConfig
+    ) -> bool:
+        """Check effective interval, daily cap, and failure backoff."""
+        api_healthy = self._api_healthy(provider, account)
+
+        # 1. Interval gate: hard floor MIN_SCRAPE_INTERVAL_SEC, plus the
+        #    provider's effective interval (with 20% slack so jitter in the
+        #    cycle sleep does not skip a whole cycle).
         last_time = self._storage.get_last_scrape_time(provider, account)
         if last_time is not None:
             elapsed = (datetime.now(timezone.utc) - last_time).total_seconds()
-            if elapsed < MIN_SCRAPE_INTERVAL_SEC:
+            effective_sec = self._effective_interval_minutes(provider, provider_config) * 60
+            gate_sec = max(float(MIN_SCRAPE_INTERVAL_SEC), effective_sec * 0.8)
+            if elapsed < gate_sec:
                 log.debug(
-                    "Skipping %s/%s — last scrape %.0fs ago (min %ds)",
+                    "Skipping %s/%s — last scrape %.0fs ago (gate %.0fs)",
                     provider,
                     account,
                     elapsed,
-                    MIN_SCRAPE_INTERVAL_SEC,
+                    gate_sec,
                 )
                 return False
 
         # 2. Daily cap: if >= DAILY_LAUNCH_CAP, switch to 30-min interval.
+        #    The cap exists to bound expensive TUI launches; a provider on a
+        #    healthy API source is exempt (its polls are cheap HTTP/RPC calls
+        #    and 5-min polling alone would exceed the cap within a day).
         count_24h = self._storage.get_launch_count_24h(provider, account)
-        if count_24h >= DAILY_LAUNCH_CAP:
+        if count_24h >= DAILY_LAUNCH_CAP and not api_healthy:
             if last_time is not None:
                 elapsed_since = (datetime.now(timezone.utc) - last_time).total_seconds()
                 if elapsed_since < BACKOFF_INTERVAL_MIN * 60:
@@ -281,11 +331,12 @@ class Scheduler:
         captured_at = datetime.now(timezone.utc)
 
         log.info(
-            "Scrape succeeded for %s/%s — %d windows in %dms",
+            "Scrape succeeded for %s/%s — %d windows in %dms via %s",
             provider_name,
             account.name,
             len(result.windows),
             duration_ms,
+            getattr(result, "source", "scrape"),
         )
 
         # 1. Record the attempt.
@@ -355,6 +406,12 @@ class Scheduler:
 
         account_state["windows"] = windows_state
         account_state["last_scrape"] = captured_at.isoformat()
+        # Additive fields (2026-07-05): which source-chain link produced the
+        # data and when it was actually fetched. Existing consumers (plasmoid,
+        # web view, KPI dash, panel formatters, handoff hint) ignore unknown
+        # keys, so this is backward compatible.
+        account_state["source"] = getattr(result, "source", "scrape")
+        account_state["fetched_at"] = captured_at.isoformat()
 
         if events:
             account_state["last_events"] = [
