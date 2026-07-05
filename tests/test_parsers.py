@@ -244,6 +244,21 @@ def test_codex_parse_all_keys(codex_fixture_text: str) -> None:
     assert keys == {"5h", "week", "5h-gpt-5-3-codex-spark", "week-gpt-5-3-codex-spark"}
 
 
+def test_codex_parse_labels(codex_fixture_text: str) -> None:
+    """Labels carry window + model so no two rows read identically.
+
+    Account-wide 5h/week read '<window> · all models'; the Spark sublimits
+    prefix the model name (which otherwise lived only in the key).
+    """
+    windows = codex_parse_status(codex_fixture_text)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert by_key["5h"].label == "5h · all models"
+    assert by_key["week"].label == "Weekly · all models"
+    assert by_key["5h-gpt-5-3-codex-spark"].label == "GPT-5.3-Codex-Spark · 5h"
+    assert by_key["week-gpt-5-3-codex-spark"].label == "GPT-5.3-Codex-Spark · Weekly"
+
+
 def test_codex_parse_resets_at(codex_fixture_text: str) -> None:
     """Reset times in 'HH:MM on DD Mon' format should be parsed."""
     windows = codex_parse_status(codex_fixture_text)

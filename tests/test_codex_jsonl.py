@@ -69,6 +69,10 @@ def test_jsonl_parse_fresh_windows() -> None:
     assert by_key["5h"].percent_used == 25
     assert by_key["week"].percent_used == 80
     assert by_key["5h"].resets_at == datetime.fromtimestamp(future_5h)
+    # Aggregate windows are account-wide (all models) — labelled consistently
+    # with the scrape path so a merged state never mixes label styles per key.
+    assert by_key["5h"].label == "5h · all models"
+    assert by_key["week"].label == "Weekly · all models"
 
 
 def test_jsonl_expired_window_treated_as_reset() -> None:

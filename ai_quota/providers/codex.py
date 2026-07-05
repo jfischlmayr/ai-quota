@@ -104,6 +104,29 @@ def _slugify_model(model: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
 
 
+# Human-facing window-type names for display labels (rendered as "model · window").
+_WINDOW_DISPLAY: dict[str, str] = {
+    "5h": "5h",
+    "week": "Weekly",
+    "code-review-week": "Code review weekly",
+}
+
+
+def _display_label(window_type: str, model_section: str | None) -> str:
+    """Build a "<model> · <window>" display label.
+
+    Codex' bare 5h/week windows are the account-wide plan limits across every
+    model, so they read "<window> · all models"; per-model sublimits (e.g. the
+    Spark windows) get the model name prefixed. This mirrors how the key encodes
+    the model (see _classify_label) so no display surface shows two identically
+    labelled rows.
+    """
+    base = _WINDOW_DISPLAY.get(window_type, window_type)
+    if model_section:
+        return f"{model_section} · {base}"
+    return f"{base} · all models"
+
+
 def _classify_label(label: str, model_section: str | None = None) -> str | None:
     """Return the canonical key for a label line, or None."""
     for key in ("code-review-week", "5h", "week"):
@@ -183,6 +206,9 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
                 log.warning("codex: could not classify label %r, skipping", label_line)
                 i += 1
                 continue
+            # Canonical window type (model stripped) for a consistent display label.
+            base_key = _classify_label(label_line, None) or key
+            window_label = _display_label(base_key, model_section)
 
             # Try inline reset: "(resets ...)" on the same line.
             resets_at: datetime | None = None
@@ -201,7 +227,7 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
             windows.append(
                 QuotaWindow(
                     key=key,
-                    label=label_line,
+                    label=window_label,
                     percent_used=percent_used,
                     resets_at=resets_at,
                     raw_text=raw_block,
@@ -299,8 +325,8 @@ def parse_session_rate_limits(
 
     windows: list[QuotaWindow] = []
     for part, key, label in (
-        (prim, "5h", "5h limit"),
-        (rate_limits.get("secondary") or {}, "week", "Weekly limit"),
+        (prim, "5h", _display_label("5h", None)),
+        (rate_limits.get("secondary") or {}, "week", _display_label("week", None)),
     ):
         pct_raw = part.get("used_percent")
         if pct_raw is None:
