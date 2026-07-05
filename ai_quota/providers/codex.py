@@ -1,11 +1,31 @@
-"""Codex CLI provider -- scrapes /status via tmux."""
+"""Codex CLI provider -- app-server API primary, JSONL + tmux scrape fallbacks.
+
+Source chain (see ai_quota.sources for the degraded/re-probe logic):
+
+1. ``codex app-server`` JSON-RPC (newline-delimited over stdio):
+   initialize -> initialized -> account/rateLimits/read. No TUI, no quota
+   consumed, answers in a few seconds. stdin must stay open until the
+   response arrives (the server exits early otherwise).
+2. Latest ``rate_limits`` line from the newest rollout-*.jsonl session file
+   (written by every codex session). If its resets_at lies in the past the
+   window is treated as reset (0 %) and marked derived in raw_text.
+3. tmux scrape of /status (previous primary, now last resort).
+"""
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import threading
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 
+from ai_quota import __version__
 from ai_quota.config import AccountConfig
 from ai_quota.providers.base import (
     Account,
@@ -14,9 +34,12 @@ from ai_quota.providers.base import (
     ScrapeOk,
     ScrapeResult,
 )
+from ai_quota.sources import SourceError, SourceHealth, SourceUnavailable
 from ai_quota.tmux import TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
+
+APP_SERVER_TIMEOUT_SEC = 20
 
 FIELD_KEYS: dict[str, list[str]] = {
     "5h": ["5h", "5-hour", "5 hour", "5-Hour"],
@@ -224,11 +247,260 @@ def _try_parse_reset(text: str) -> datetime | None:
     return None
 
 
+# ------------------------------------------------------------------
+# API primary source: `codex app-server` JSON-RPC
+# ------------------------------------------------------------------
+
+
+def _fetch_app_server_rate_limits(
+    codex_bin: str,
+    env: dict[str, str] | None = None,
+    timeout: int = APP_SERVER_TIMEOUT_SEC,
+) -> dict[str, Any]:
+    """Run the initialize -> account/rateLimits/read exchange, return `result`.
+
+    The exchange runs in a worker thread bounded by a wall-clock deadline
+    (readline on a silent process would otherwise block forever). stdin is
+    kept open for the whole exchange and only closed afterwards.
+    """
+    proc = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell
+        [codex_bin, "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+    )
+    outcome: dict[str, Any] = {}
+
+    def _send(obj: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def _exchange() -> None:
+        try:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {
+                            "name": "ai-quota",
+                            "title": "ai-quota",
+                            "version": __version__,
+                        }
+                    },
+                }
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("id") == 1:
+                    if "error" in msg:
+                        code = (msg.get("error") or {}).get("code")
+                        outcome["error"] = f"initialize rpc-error code={code}"
+                        return
+                    _send({"jsonrpc": "2.0", "method": "initialized"})
+                    _send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
+                elif msg.get("id") == 2:
+                    if "error" in msg:
+                        code = (msg.get("error") or {}).get("code")
+                        outcome["error"] = f"rateLimits rpc-error code={code}"
+                    else:
+                        outcome["result"] = msg.get("result")
+                    return
+            outcome.setdefault("error", "app-server closed stdout before responding")
+        except BrokenPipeError:
+            outcome.setdefault("error", "app-server pipe closed")
+        except Exception as exc:  # noqa: BLE001
+            outcome.setdefault("error", f"exchange failed ({type(exc).__name__})")
+
+    worker = threading.Thread(target=_exchange, daemon=True)
+    worker.start()
+    worker.join(timeout)
+
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except OSError:
+        pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+    if worker.is_alive() or not outcome:
+        raise SourceError(f"app-server timeout after {timeout}s")
+    if "error" in outcome:
+        raise SourceError(str(outcome["error"]))
+    result = outcome.get("result")
+    if not isinstance(result, dict):
+        raise SourceError("app-server returned no result")
+    return result
+
+
+def _unix_to_local_naive(ts: Any) -> datetime | None:
+    """Unix timestamp -> naive local datetime (state.json's historic format)."""
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ts)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _windows_from_rate_limit(entry: dict[str, Any], suffix: str, origin: str) -> list[QuotaWindow]:
+    """Map one {primary, secondary} rate-limit entry onto 5h/week windows."""
+    windows: list[QuotaWindow] = []
+    for part_name, key, label in (
+        ("primary", "5h", "5h limit"),
+        ("secondary", "week", "Weekly limit"),
+    ):
+        part = entry.get(part_name) or {}
+        pct = part.get("usedPercent")
+        if pct is None:
+            continue
+        windows.append(
+            QuotaWindow(
+                key=f"{key}{suffix}",
+                label=label,
+                percent_used=int(round(float(pct))),
+                resets_at=_unix_to_local_naive(part.get("resetsAt")),
+                raw_text=f"{origin}:{part_name}{suffix}",
+            )
+        )
+    return windows
+
+
+def parse_app_server_rate_limits(result: dict[str, Any]) -> list[QuotaWindow]:
+    """Map account/rateLimits/read result onto the scrape-compatible keys.
+
+    Base account limits -> "5h" / "week"; every extra entry in
+    rateLimitsByLimitId (e.g. codex_bengalfox, limitName
+    "GPT-5.3-Codex-Spark") -> "5h-<slug>" / "week-<slug>" — the same keys
+    the tmux scrape path produces from the /status model sub-sections.
+    """
+    rate = result.get("rateLimits") or {}
+    if (rate.get("primary") or {}).get("usedPercent") is None:
+        raise SourceError("missing rateLimits.primary.usedPercent")
+
+    windows = _windows_from_rate_limit(rate, "", "app-server")
+
+    base_id = rate.get("limitId")
+    by_id = result.get("rateLimitsByLimitId") or {}
+    for limit_id in sorted(by_id):
+        entry = by_id[limit_id]
+        if not isinstance(entry, dict) or limit_id == base_id:
+            continue
+        name = entry.get("limitName") or limit_id
+        windows.extend(
+            _windows_from_rate_limit(entry, f"-{_slugify_model(str(name))}", "app-server")
+        )
+    return windows
+
+
+# ------------------------------------------------------------------
+# Fallback 1: latest rate_limits line from rollout-*.jsonl session files
+# ------------------------------------------------------------------
+
+
+def parse_session_rate_limits(
+    rate_limits: dict[str, Any], *, now: datetime | None = None
+) -> list[QuotaWindow]:
+    """Map a session-file rate_limits payload (snake_case) onto 5h/week windows.
+
+    The sample is as old as the last codex session activity. If a window's
+    resets_at already lies in the past, the window has reset since the sample
+    was written: report 0 % with no reset time and mark it derived.
+    """
+    now = now or datetime.now()
+    prim = rate_limits.get("primary") or {}
+    if prim.get("used_percent") is None:
+        raise SourceError("missing rate_limits.primary.used_percent")
+
+    windows: list[QuotaWindow] = []
+    for part, key, label in (
+        (prim, "5h", "5h limit"),
+        (rate_limits.get("secondary") or {}, "week", "Weekly limit"),
+    ):
+        pct_raw = part.get("used_percent")
+        if pct_raw is None:
+            continue
+        percent = int(round(float(pct_raw)))
+        resets_at = _unix_to_local_naive(part.get("resets_at"))
+        raw = f"jsonl:{key}"
+        if resets_at is not None and resets_at <= now:
+            percent = 0
+            resets_at = None
+            raw = f"jsonl:{key} derived-reset (window reset after last session sample)"
+        windows.append(
+            QuotaWindow(
+                key=key,
+                label=label,
+                percent_used=percent,
+                resets_at=resets_at,
+                raw_text=raw,
+            )
+        )
+    return windows
+
+
+def _latest_rollout_rate_limits(
+    sessions_dir: Path, max_files: int = 5
+) -> dict[str, Any] | None:
+    """Last rate_limits payload from the newest rollout files (newest first).
+
+    The newest rollout can be a just-started session without a token_count
+    line yet, so up to *max_files* newest files are checked before giving up.
+    """
+    if not sessions_dir.is_dir():
+        return None
+    try:
+        files = sorted(
+            sessions_dir.glob("*/*/*/rollout-*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for path in files[:max_files]:
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            payload = obj.get("payload") if isinstance(obj, dict) else None
+            rate_limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+            if isinstance(rate_limits, dict):
+                return rate_limits
+    return None
+
+
 class CodexProvider:
     name = "codex"
 
-    def __init__(self, accounts_config: list[AccountConfig]) -> None:
+    def __init__(
+        self,
+        accounts_config: list[AccountConfig],
+        health: SourceHealth | None = None,
+    ) -> None:
         self._accounts_config = accounts_config
+        self._health = health or SourceHealth()
 
     def accounts(self) -> list[Account]:
         return [
@@ -237,15 +509,89 @@ class CodexProvider:
         ]
 
     def scrape(self, account: Account, timeout: int = 90) -> ScrapeResult:
-        log.info("codex: scraping account=%s", account.name)
+        started = time.monotonic()
+
+        # 1. API primary source (app-server JSON-RPC).
+        result = self._try_api(account)
+        if result is not None:
+            return result
+
+        # 2. Fallback 1: newest session-file rate_limits line.
+        result = self._try_jsonl(account)
+        if result is not None:
+            return result
+
+        # 3. Fallback 2: tmux scrape (with the remaining time budget).
+        remaining = max(30, int(timeout - (time.monotonic() - started)))
+        log.info("codex: scraping account=%s (fallback)", account.name)
         try:
-            return self._scrape_inner(account, timeout)
+            return self._scrape_inner(account, remaining)
         except TmuxTimeout as exc:
             log.error("codex: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("codex: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
+
+    def _try_api(self, account: Account) -> ScrapeOk | None:
+        """Attempt the app-server API. Returns None to fall through."""
+        if not self._health.should_try_api(self.name, account.name):
+            log.debug("codex: api degraded, skipping until re-probe")
+            return None
+
+        codex_bin = shutil.which("codex")
+        if codex_bin is None:
+            # Deterministic local condition — no degraded-count (parity with
+            # SourceUnavailable semantics).
+            log.info("codex: binary not on PATH — using fallback chain")
+            return None
+
+        env = {**os.environ, **account.env}
+        try:
+            payload = _fetch_app_server_rate_limits(codex_bin, env=env)
+            windows = parse_app_server_rate_limits(payload)
+        except SourceError as exc:
+            self._health.record_api_failure(self.name, account.name)
+            log.warning("codex: app-server failed (%s) — using fallback chain", exc)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self._health.record_api_failure(self.name, account.name)
+            log.warning(
+                "codex: unexpected app-server error (%s) — using fallback chain",
+                type(exc).__name__,
+            )
+            return None
+
+        self._health.record_api_success(self.name, account.name)
+        log.info(
+            "codex: rate limits via app-server account=%s keys=%s",
+            account.name,
+            [w.key for w in windows],
+        )
+        return ScrapeOk(windows, source="api")
+
+    def _try_jsonl(self, account: Account) -> ScrapeOk | None:
+        """Attempt the session-file fallback. Returns None to fall through."""
+        codex_home = Path(account.env.get("CODEX_HOME") or "~/.codex").expanduser()
+        try:
+            rate_limits = _latest_rollout_rate_limits(codex_home / "sessions")
+            if rate_limits is None:
+                log.info("codex: no rate_limits line in recent session files")
+                return None
+            windows = parse_session_rate_limits(rate_limits)
+        except SourceUnavailable as exc:
+            log.info("codex: jsonl fallback unavailable (%s)", exc)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("codex: jsonl fallback failed (%s)", type(exc).__name__)
+            return None
+
+        log.info(
+            "codex: rate limits via session jsonl account=%s keys=%s",
+            account.name,
+            [w.key for w in windows],
+        )
+        return ScrapeOk(windows, source="jsonl")
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
         with tmux_session("codex", env=account.env) as sess:
