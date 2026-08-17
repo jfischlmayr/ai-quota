@@ -32,6 +32,7 @@ _PROVIDER_CLASSES: dict[str, tuple[str, str]] = {
     "codex": ("ai_quota.providers.codex", "CodexProvider"),
     "gemini": ("ai_quota.providers.gemini", "GeminiProvider"),
     "antigravity": ("ai_quota.providers.antigravity", "AntigravityProvider"),
+    "grok": ("ai_quota.providers.grok", "GrokProvider"),
 }
 
 
