@@ -12,7 +12,11 @@ from datetime import datetime
 
 from ai_quota.panel import format_reset_display
 from ai_quota.providers.antigravity import _parse_refresh_delta, _parse_usage_panel
-from ai_quota.providers.claude import _parse_usage_tab, _try_parse_reset
+from ai_quota.providers.claude import (
+    _parse_usage_tab,
+    _trust_accept_selected,
+    _try_parse_reset,
+)
 from ai_quota.providers.codex import _parse_status as codex_parse_status
 from ai_quota.providers.gemini import _parse_stats as gemini_parse_stats
 from ai_quota.providers.gemini import _parse_status_bar as gemini_parse_status_bar
@@ -384,3 +388,35 @@ def test_gemini_status_bar_parse(gemini_status_bar_text: str) -> None:
 def test_gemini_status_bar_no_data() -> None:
     windows = gemini_parse_status_bar("some random text with no percentage")
     assert windows == []
+
+
+# --- folder-trust menu selection -------------------------------------------
+# Claude Code >= 2.1.x pre-highlights "No, exit"; pressing Enter there exits the
+# CLI and kills the tmux session, which surfaced as an opaque send-keys failure.
+
+_TRUST_DEFAULT = """ Quick safety check: Is this a project you created or one you trust?
+
+ \u276f No, exit
+   Yes, I trust this folder
+"""
+
+_TRUST_MOVED = """ Quick safety check: Is this a project you created or one you trust?
+
+   No, exit
+ \u276f Yes, I trust this folder
+"""
+
+
+def test_trust_accept_not_selected_by_default() -> None:
+    assert _trust_accept_selected(_TRUST_DEFAULT) is False
+
+
+def test_trust_accept_selected_after_move() -> None:
+    assert _trust_accept_selected(_TRUST_MOVED) is True
+
+
+def test_trust_accept_selected_ignores_ansi() -> None:
+    coloured = _TRUST_MOVED.replace(
+        "\u276f Yes", "\x1b[1m\u276f\x1b[0m Yes"
+    )
+    assert _trust_accept_selected(coloured) is True

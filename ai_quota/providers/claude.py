@@ -75,6 +75,24 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+# The folder-trust prompt is a selectable menu, not a plain confirm. Claude Code
+# >= 2.1.x pre-highlights "No, exit", so a bare Enter answers *no*: the CLI exits,
+# tmux tears the session down, and every later send-keys dies with an opaque
+# CalledProcessError instead of a readable scrape error. Move the cursor onto the
+# accept option first, and only then press Enter.
+_TRUST_ACCEPT_RE = re.compile(r"yes,\s*i\s*trust", re.IGNORECASE)
+_TRUST_CURSOR_RE = re.compile(r"^\s*[>\u276f]")
+_TRUST_MAX_MOVES = 4
+
+
+def _trust_accept_selected(capture: str) -> bool:
+    """True if the trust menu cursor already sits on the "Yes, I trust" option."""
+    for line in _strip_ansi(capture).splitlines():
+        if _TRUST_CURSOR_RE.match(line) and _TRUST_ACCEPT_RE.search(line):
+            return True
+    return False
+
+
 def _parse_usage_tab(text: str) -> list[QuotaWindow]:
     """Parse captured pane text into QuotaWindow entries."""
     text = _strip_ansi(text)
@@ -257,9 +275,18 @@ class ClaudeProvider:
             log.debug("claude: waiting for initial prompt")
             capture = sess.wait_for(r"trust|[>❯]", timeout=timeout)
 
-            # 2. If trust prompt, press Enter to accept.
+            # 2. If trust prompt, select the accept option, then Enter.
             if "trust" in capture.lower():
                 log.info("claude: trust prompt detected, accepting")
+                moves = 0
+                while not _trust_accept_selected(capture) and moves < _TRUST_MAX_MOVES:
+                    sess.send_key("Down")
+                    time.sleep(0.3)
+                    capture = sess.capture()
+                    moves += 1
+                if not _trust_accept_selected(capture):
+                    log.error("claude: trust menu has no selectable accept option")
+                    return ScrapeErr("trust-accept-not-selectable")
                 sess.send_key("Enter")
                 sess.wait_for(r"[>❯]", timeout=timeout)
 

@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 
 from ai_quota.config import AccountConfig
-from ai_quota.providers.grok import GrokProvider, parse_usage_modal
+from ai_quota.providers.grok import (
+    _UPSELL_RE,
+    _WEEK_LABEL_RE,
+    GrokProvider,
+    _strip,
+    parse_usage_modal,
+)
 from ai_quota.storage import apply_result_to_state
 from ai_quota.providers.base import ScrapeOk
 
@@ -96,3 +102,28 @@ def test_state_shape_is_what_the_manager_reads():
     week = state["providers"]["grok"]["accounts"]["default"]["windows"]["week"]
     assert week["percent_used"] == 0
     assert week["resets_at"].startswith("2026-08-24T15:01")
+
+
+# --- free-tier upsell -------------------------------------------------------
+# A non-SuperGrok account gets this instead of the weekly-limit bars; it must be
+# reported as "account-not-supergrok", not as a generic "modal never rendered".
+
+_UPSELL_CAPTURE = """Unlock all features with SuperGrok.
+1 (o) Upgrade to SuperGrok        For everyday coding and productivity tasks
+2 (o) Upgrade to SuperGrok Plus   Significantly higher usage and rate limits
+3 (o) Upgrade to SuperGrok Heavy  Get the most out of Grok Build.
+"""
+
+
+def test_upsell_is_detected():
+    assert _UPSELL_RE.search(_UPSELL_CAPTURE)
+
+
+def test_upsell_has_no_weekly_window():
+    assert not any(_WEEK_LABEL_RE.match(l) for l in _strip(_UPSELL_CAPTURE))
+    assert parse_usage_modal(_UPSELL_CAPTURE) == []
+
+
+def test_real_usage_modal_is_not_flagged_as_upsell():
+    text = (FIXTURES / "grok_usage_tab.txt").read_text()
+    assert any(_WEEK_LABEL_RE.match(l) for l in _strip(text))

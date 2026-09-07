@@ -39,6 +39,12 @@ _RESET_RE = re.compile(
     r"^Resets:\s*([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})\s*$",
     re.IGNORECASE,
 )
+# Free-tier accounts get an upgrade nag from /usage instead of the quota bars.
+# Detect it so the operator sees "this account has no quota view" rather than a
+# misleading "the modal never rendered".
+_UPSELL_RE = re.compile(r"Unlock all features|Upgrade to SuperGrok", re.IGNORECASE)
+# Either outcome means /usage was actually submitted -- stop pressing Enter.
+_USAGE_SETTLED = r"Weekly limit|Unlock all features|Upgrade to SuperGrok"
 
 
 def _strip(text: str) -> list[str]:
@@ -158,15 +164,32 @@ class GrokProvider:
             for attempt in range(2):
                 log.debug("grok: sending /usage (attempt %d)", attempt + 1)
                 sess.send_text("/usage")
+                # Grok >= 1.0.13 pops a slash-command autocomplete row the moment
+                # "/usage" is typed. The first Enter only dismisses that row and
+                # leaves the command sitting unsent in the composer, so a second
+                # Enter is what actually submits it. The extra press is safe: on a
+                # build without the popup it just submits an empty composer.
                 sess.send_key("Enter")
+                time.sleep(0.5)
+                if not re.search(_USAGE_SETTLED, sess.capture()):
+                    sess.send_key("Enter")
                 try:
-                    final_capture = sess.wait_for(r"Weekly limit", timeout=40)
+                    final_capture = sess.wait_for(_USAGE_SETTLED, timeout=30)
                     break
                 except TmuxTimeout:
                     log.warning("grok: usage modal not visible (attempt %d)", attempt + 1)
                     time.sleep(2)
             if not final_capture:
                 return ScrapeErr("usage-not-rendered")
+
+            if _UPSELL_RE.search(final_capture) and not any(
+                _WEEK_LABEL_RE.match(line) for line in _strip(final_capture)
+            ):
+                log.warning(
+                    "grok: /usage showed the SuperGrok upsell -- account=%s has no "
+                    "weekly-quota view (not on a paid plan?)", account.name,
+                )
+                return ScrapeErr("account-not-supergrok")
 
             # 3. The percentage renders a beat after the label -- re-capture
             #    until it parses, then give up rather than report a fake 0%.
