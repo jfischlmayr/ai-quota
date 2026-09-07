@@ -487,3 +487,42 @@ def test_provider_post_reset_triggers_tmux(tmp_path: Path, monkeypatch) -> None:
     result = provider.scrape(account)
     assert calls, "post-reset rule must trigger exactly one tmux scrape"
     assert result is scraped
+
+
+def test_jsonl_classifies_by_window_minutes_not_position() -> None:
+    """An account whose PRIMARY slot carries the weekly window must still land under "week".
+
+    Seen live on 2026-09-07: primary = {used_percent 18, window_minutes 10080}, secondary = null.
+    The old positional mapping filed that 18% under "5h" and left "week" empty — which silently
+    blinds agentsuite's codex park/bounded gate, because codex_quota() reads windows["week"] and
+    treats missing data as "warn + launch".
+    """
+    now = datetime(2026, 9, 7, 21, 25, 0)
+    resets = int((now + timedelta(days=7)).timestamp())
+    windows = parse_session_rate_limits(
+        {
+            "limit_id": "codex",
+            "primary": {"used_percent": 18.0, "window_minutes": 10080, "resets_at": resets},
+            "secondary": None,
+        },
+        now=now,
+    )
+    by_key = {w.key: w for w in windows}
+    assert set(by_key) == {"week"}, by_key
+    assert by_key["week"].percent_used == 18
+    assert "week" in by_key["week"].label.lower() or "Weekly" in by_key["week"].label
+
+
+def test_jsonl_falls_back_to_position_without_window_minutes() -> None:
+    """Older payloads omit window_minutes entirely — keep the historical positional reading."""
+    now = datetime(2026, 9, 7, 21, 25, 0)
+    fut = int((now + timedelta(hours=2)).timestamp())
+    windows = parse_session_rate_limits(
+        {
+            "primary": {"used_percent": 25.0, "resets_at": fut},
+            "secondary": {"used_percent": 80.0, "resets_at": fut},
+        },
+        now=now,
+    )
+    by_key = {w.key: w.percent_used for w in windows}
+    assert by_key == {"5h": 25, "week": 80}, by_key

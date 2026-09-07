@@ -309,6 +309,24 @@ def _unix_to_utc(ts: Any) -> datetime | None:
         return None
 
 
+# Codex' rate_limits payload is POSITIONAL (primary/secondary), but which real window sits in
+# which slot depends on the account: a Pro account sends primary=5h + secondary=weekly, while the
+# account seen on 2026-09-07 sends primary=WEEKLY (window_minutes 10080) and secondary=null.
+# Trusting the position silently files a weekly value under "5h", which leaves windows["week"]
+# empty — and agentsuite's codex_quota() reads exactly that key, so its park/bounded gate goes
+# blind (missing data is deliberately read as "warn + launch"). Classify by the declared window
+# length instead, and only fall back to the positional guess when the field is absent.
+_WEEK_MIN_MINUTES = 1440  # >= a day of window is a "weekly"-class limit, not a session limit
+
+
+def _window_key(window_minutes: Any, fallback: str) -> str:
+    try:
+        minutes = int(window_minutes)
+    except (TypeError, ValueError):
+        return fallback
+    return "week" if minutes >= _WEEK_MIN_MINUTES else "5h"
+
+
 def parse_session_rate_limits(
     rate_limits: dict[str, Any], *, now: datetime | None = None
 ) -> list[QuotaWindow]:
@@ -323,14 +341,14 @@ def parse_session_rate_limits(
     if prim.get("used_percent") is None:
         raise ValueError("missing rate_limits.primary.used_percent")
 
+    sec = rate_limits.get("secondary") or {}
     windows: list[QuotaWindow] = []
-    for part, key, label in (
-        (prim, "5h", _display_label("5h", None)),
-        (rate_limits.get("secondary") or {}, "week", _display_label("week", None)),
-    ):
+    for part, fallback_key in ((prim, "5h"), (sec, "week")):
         pct_raw = part.get("used_percent")
         if pct_raw is None:
             continue
+        key = _window_key(part.get("window_minutes"), fallback_key)
+        label = _display_label(key, None)
         percent = int(round(float(pct_raw)))
         resets_at = _unix_to_local_naive(part.get("resets_at"))
         raw = f"jsonl:{key}"
