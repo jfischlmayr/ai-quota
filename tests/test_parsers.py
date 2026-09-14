@@ -4,6 +4,7 @@ Tests the PARSING logic only -- no tmux interaction needed.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from ai_quota.providers.claude import (
     _trust_accept_selected,
     _try_parse_reset,
 )
+from ai_quota.providers.codex import _PANEL_READY_RE as codex_panel_ready_re
 from ai_quota.providers.codex import _parse_status as codex_parse_status
 from ai_quota.providers.gemini import _parse_stats as gemini_parse_stats
 from ai_quota.providers.gemini import _parse_status_bar as gemini_parse_status_bar
@@ -273,6 +275,73 @@ def test_codex_parse_resets_at(codex_fixture_text: str) -> None:
     assert by_key["5h"].resets_at.month == 5
     assert by_key["week"].resets_at is not None
     assert by_key["week"].resets_at.day == 24
+
+
+# ── Codex (Panel-Erkennung — codex-cli 0.154 Regression) ────────────
+
+
+@pytest.fixture()
+def codex_popup_0154() -> str:
+    """Was auf dem Schirm steht, NACHDEM "/status" getippt, aber BEVOR Enter gedrueckt wurde."""
+    return (FIXTURES / "codex_slash_popup_0154.txt").read_text()
+
+
+@pytest.fixture()
+def codex_panel_0154() -> str:
+    return (FIXTURES / "codex_status_0154.txt").read_text()
+
+
+def _panel_ready(text: str) -> bool:
+    """Exakt so, wie Session.wait_for() das Muster benutzt: neu kompiliert mit re.DOTALL."""
+    return bool(re.compile(codex_panel_ready_re.pattern, re.DOTALL).search(text))
+
+
+def test_codex_panel_regex_ignores_the_slash_autocomplete(codex_popup_0154: str) -> None:
+    """Das Autocomplete-Popup darf NICHT als offenes Panel durchgehen.
+
+    Genau daran ist der Scraper ab codex-cli 0.154 gestorben: die Popup-Zeile
+    "/status  show current session configuration and token usage" enthaelt "usage", das alte
+    Muster matchte darauf, wait_for() kam sofort zurueck und die Enter-Retry-Schleife brach nach
+    dem ersten Enter ab — den das Autocomplete schluckt. Das Panel ging nie auf, der letzte Wert
+    fror vier Tage lang ein und das Quota-Gate parkte auf einer Zahl von vorgestern.
+    """
+    assert "token usage" in codex_popup_0154, "Fixture soll genau die Popup-Zeile enthalten"
+    assert not _panel_ready(codex_popup_0154)
+
+
+def test_codex_panel_regex_ignores_the_status_line(codex_panel_0154: str) -> None:
+    """Die Status-Zeile am unteren Rand traegt bei aktivem [tui].status_line selbst ein Limit
+    ("weekly 100% left") und ist schon VOR dem Panel da — ein Prozent-Muster allein taugt also
+    nicht als Panel-Erkennung."""
+    status_line = [ln for ln in codex_panel_0154.splitlines() if "Context" in ln and "%" in ln]
+    assert status_line, "Fixture soll die Status-Zeile enthalten"
+    assert not _panel_ready("\n".join(status_line))
+
+
+def test_codex_panel_regex_matches_every_known_panel_format(codex_panel_0154: str) -> None:
+    """Alle drei realen /status-Formate muessen weiterhin als 'Panel offen' gelten."""
+    for name in ("codex_status.txt", "codex_status_boxed.txt", "codex_status_0154.txt"):
+        assert _panel_ready((FIXTURES / name).read_text()), name
+
+
+def test_codex_parse_0154_panel(codex_panel_0154: str) -> None:
+    """Der 0.154-Panelinhalt parst korrekt — inklusive "100% left" → 0 % used.
+
+    Und die Status-Zeile darf kein Geisterfenster erzeugen: sie traegt ein Prozent, aber kein
+    klassifizierbares Label.
+    """
+    windows = codex_parse_status(codex_panel_0154)
+    assert windows is not None
+    by_key = {w.key: w for w in windows}
+    assert set(by_key) == {"week", "5h-gpt-5-3-codex-spark", "week-gpt-5-3-codex-spark"}
+    assert by_key["week"].percent_used == 0  # 100% left
+    assert by_key["week"].resets_at is not None
+    assert (by_key["week"].resets_at.day, by_key["week"].resets_at.month) == (21, 9)
+
+
+def test_codex_popup_alone_parses_to_nothing(codex_popup_0154: str) -> None:
+    """Ohne Panel gibt es keine Fenster — der Scraper darf aus dem Popup nichts ableiten."""
+    assert codex_parse_status(codex_popup_0154) is None
 
 
 # ── Codex (boxed /status — real codex-cli 0.142.5 format) ────────────

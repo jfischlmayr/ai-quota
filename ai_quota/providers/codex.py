@@ -83,6 +83,25 @@ _BAR_RE = re.compile(r"^[\s│╭╮╰╯─┌┐└┘├┤┬┴┼█░�
 # Model sub-section header, e.g. "GPT-5.3-Codex-Spark limit:"
 _MODEL_HEADER_RE = re.compile(r"^(.+?)\s+limit:\s*$", re.IGNORECASE)
 
+# "Ist das /status-Panel oben?" — bewusst NUR das Label einer Limit-Zeile ("5h limit:",
+# "Weekly limit:", "<Modell> limit:"). Frueher stand hier `requests|usage|limit|%\s*(?:used|left)`,
+# und jedes dieser lockeren Alternativen matcht in codex-cli 0.154 etwas, das VOR dem Panel da ist:
+#   • das Slash-Autocomplete, das schon auf "/" aufgeht:
+#       "/status      show current session configuration and token usage"   → `usage`
+#   • die Status-Zeile am unteren Rand (wenn [tui].status_line ein Limit zeigt):
+#       "gpt-5.6-sol high · Context 0% used · weekly 100% left"             → `%\s*left`
+#   • die Panel-Kopfzeile "information on rate limits and credits"          → `limit`
+# wait_for() kehrte damit sofort zurueck, die Enter-Retry-Schleife brach nach dem ERSTEN Enter ab
+# — und genau den schluckt das Autocomplete (siehe Kommentar in _scrape_inner). Ergebnis: das Panel
+# ging nie auf, der Scrape starb mit "codex-status-not-loaded" und der letzte Wert fror ein.
+# Der Doppelpunkt ist der Diskriminator: weder Popup noch Status-Zeile noch Kopfzeile haben ihn.
+# Er steht am Panel-RAHMEN, der vor den Werten rendert — die asynchron nachladenden Zahlen holt
+# danach weiterhin die Werte-Schleife in _scrape_inner ab.
+# (?i) steht INLINE im Muster, nicht als re-Flag: Session.wait_for() bekommt nur den
+# Pattern-String und rekompiliert ihn selbst (mit re.DOTALL) — ein Flag am compile()-Aufruf
+# waere auf dem Weg verloren gegangen.
+_PANEL_READY_RE = re.compile(r"(?i)\blimit:")
+
 # Box-drawing borders wrapping every line in codex-cli >=0.142 /status output,
 # e.g. "│  5h limit:  [bar] 78% left  │". Stripped before parsing so the trailing
 # border doesn't defeat model-header / reset matching (which anchor on end-of-line).
@@ -640,13 +659,12 @@ class CodexProvider:
             sess.send_text("/status")
             time.sleep(1.0)  # let the autocomplete popup settle
 
-            panel_re = r"requests|usage|limit|%\s*(?:used|left)"
             final_capture: str | None = None
             for attempt in range(4):
                 sess.send_key("Enter")
                 try:
                     final_capture = sess.wait_for(
-                        panel_re, timeout=min(timeout, 8)
+                        _PANEL_READY_RE.pattern, timeout=min(timeout, 8)
                     )
                     break
                 except TmuxTimeout:

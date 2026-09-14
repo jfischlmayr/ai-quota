@@ -1,0 +1,60 @@
+╭────────────────────────────────────────────────╮
+│ >_ OpenAI Codex (v0.154.0)                     │
+│                                                │
+│ model:     gpt-5.6-sol high   /model to change │
+│ directory: ~                                   │
+╰────────────────────────────────────────────────╯
+
+  Tip: This is GPT-6, a new generation of intelligence. Astra is state-of-the-art in coding, computer use, science, and professional work. Give it a hard problem, a half-formed idea, or anything you've been meaning to
+  build. See where it takes you.
+
+/status
+
+╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  >_ OpenAI Codex (v0.154.0)                                                                                   │
+│                                                                                                               │
+│ Visit https://chatgpt.com/codex/settings/usage for up-to-date                                                 │
+│ information on rate limits and credits                                                                        │
+│                                                                                                               │
+│  Model:                       gpt-5.6-sol (reasoning high, summaries auto)                                    │
+│  Model provider:              openai                                                                          │
+│  Directory:                   ~                                                                               │
+│  Permissions:                 Workspace (Ask for approval)                                                    │
+│  Agents.md:                   .config/orca/codex-accounts/f965dbab-a316-4b1f-816e-d3207b0ab5eb/home/AGENTS.md │
+│  Account:                     a@fintaro.ai (Pro Lite)                                                         │
+│  Collaboration mode:          Default                                                                         │
+│  Session:                     01a0a0d8-bbca-7372-bcf0-645f4228eea4                                            │
+│                                                                                                               │
+│  Weekly limit:                [████████████████████] 100% left (resets 18:13 on 21 Sep)                       │
+│  GPT-5.3-Codex-Spark limit:                                                                                   │
+│  5h limit:                    [████████████████████] 100% left (resets 23:55)                                 │
+│  Weekly limit:                [████████████████████] 100% left (resets 18:55 on 21 Sep)                       │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+
+› Ask Codex to do anything
+
+  gpt-5.6-sol high · Context 0% used · weekly 100% left
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
