@@ -1,0 +1,11 @@
+/status
+  >_ OpenAI Codex (v0.162.1)
+  Visit https://chatgpt.com/settings/usage for up-to-date
+  information on rate limits and credits
+  Model:               GPT-6.1-Sol (reasoning medium)
+  Account:             user@example.com (Pro 100)
+  Session:             00000000-0000-0000-0000-000000000000
+  Weekly limit:        [░░░░░░░░░░░░░░░░░░░░] loading...
+› Ask Codex to do anything
+  GPT-6.1-Sol medium · Context 0% used · weekly 100% left
+  ← for agents · ? for shortcuts

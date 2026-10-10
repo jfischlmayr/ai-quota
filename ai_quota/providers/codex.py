@@ -13,7 +13,16 @@ network involved. Per 15-min daemon cycle :func:`decide_source` picks one of:
 3. **scrape (idle)** — jsonl data is > 60 min old and the last tmux scrape is
    > 60 min ago: scrape (effectively max 1x/hour while codex is idle).
 4. **skip** — otherwise do nothing; the last values stay and the cycle is NOT
-   counted as a failure.
+   counted as a failure. Exception: if the STORED data is implausible (nothing
+   stored, or a window without reset time) a re-scrape is allowed after 10 min.
+
+An explicit ``ai-quota refresh`` calls ``scrape(force=True)``: no decision, always
+a real tmux scrape (the skip rule must never block it).
+
+A tmux scrape is only stored if every parsed window has a percentage in 0..100
+AND a reset time (see :func:`validate_scraped_windows`); otherwise it is a failed
+scrape and the last good value stays. A half-parsed row used to be stored as
+"0 %, no reset".
 
 The Spark sublimits (``5h-gpt-5-3-codex-spark`` / ``week-...``) only exist in
 the /status scrape. JSONL results therefore MERGE into state.json instead of
@@ -32,7 +41,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ai_quota.config import DEFAULT_STATE_DIR, DEFAULT_STATE_JSON, AccountConfig
 from ai_quota.providers.base import (
@@ -43,7 +52,7 @@ from ai_quota.providers.base import (
     ScrapeResult,
     ScrapeSkip,
 )
-from ai_quota.tmux import TmuxTimeout, tmux_session
+from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +60,7 @@ log = logging.getLogger(__name__)
 JSONL_FRESH_SEC = 60 * 60
 TMUX_IDLE_SEC = 60 * 60
 POST_RESET_GRACE_SEC = 30 * 60
+IMPLAUSIBLE_RETRY_SEC = 10 * 60
 ROLLOUT_MAX_FILES = 5
 
 FIELD_KEYS: dict[str, list[str]] = {
@@ -74,8 +84,6 @@ _RESET_INLINE_RE = re.compile(r"\(resets?\s+(.+?)\)", re.IGNORECASE)
 
 # Legacy reset line on its own: "Resets ..."
 _RESETS_LINE_RE = re.compile(r"Resets?\s+(.+)", re.IGNORECASE)
-
-_DASH_RE = re.compile(r"[—\-]{1,3}")
 
 # Progress-bar / box-drawing chrome lines to skip during label lookback.
 _BAR_RE = re.compile(r"^[\s│╭╮╰╯─┌┐└┘├┤┬┴┼█░▓▒■□▪▫|]+$")
@@ -161,18 +169,26 @@ def _classify_label(label: str, model_section: str | None = None) -> str | None:
     return None
 
 
-def _parse_status(text: str) -> list[QuotaWindow] | None:
-    """Parse Codex /status output.  Returns None if status looks unloaded."""
+def _is_limit_line(line: str) -> bool:
+    """True if *line* is a /status limit row ("<label> limit: [bar] N% left (resets ...)").
+
+    A percentage alone proves nothing: codex' bottom status line ("<model> . Context 0% used .
+    weekly 100% left") and the composer area carry percentages that are NOT panel rows. A real
+    panel row has a progress bar or spells "limit". Everything else is chrome and must never be
+    turned into a window (it would be stored as a bogus 0 % with no reset time).
+    """
+    if not _PCT_RE.search(line):
+        return False
+    return "[" in line or re.search(r"\blimit\b", line, re.IGNORECASE) is not None
+
+
+def _parse_status(text: str, now: datetime | None = None) -> list[QuotaWindow] | None:
+    """Parse Codex /status output.  Returns None if status looks unloaded (no limit rows yet)."""
     text = _strip_ansi(text)
     lines = [_strip_border(line) for line in text.splitlines()]
     windows: list[QuotaWindow] = []
 
-    pct_matches = list(_PCT_RE.finditer("\n".join(lines)))
-    if not pct_matches:
-        for line in lines:
-            stripped = line.strip()
-            if stripped and _DASH_RE.fullmatch(stripped):
-                return None
+    if not any(_is_limit_line(line) for line in lines):
         return None
 
     model_section: str | None = None
@@ -188,7 +204,7 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
             i += 1
             continue
 
-        pct_match = _PCT_RE.search(line)
+        pct_match = _PCT_RE.search(line) if _is_limit_line(line) else None
         if pct_match:
             pct_value = int(pct_match.group(1))
             mode = pct_match.group(2).lower()
@@ -233,13 +249,13 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
             resets_at: datetime | None = None
             rm = _RESET_INLINE_RE.search(line)
             if rm:
-                resets_at = _try_parse_reset(rm.group(1).strip())
+                resets_at = _try_parse_reset(rm.group(1).strip(), now)
             else:
                 # Fall back to forward scan (old format).
                 for fwd in range(i + 1, min(i + 4, len(lines))):
                     rm2 = _RESETS_LINE_RE.search(lines[fwd])
                     if rm2:
-                        resets_at = _try_parse_reset(rm2.group(1).strip())
+                        resets_at = _try_parse_reset(rm2.group(1).strip(), now)
                         break
 
             raw_block = "\n".join(lines[max(0, i - 2) : min(len(lines), i + 3)])
@@ -257,34 +273,79 @@ def _parse_status(text: str) -> list[QuotaWindow] | None:
     return windows
 
 
-def _try_parse_reset(text: str) -> datetime | None:
-    text = text.strip()
+_MONTHS = {
+    name: i
+    for i, name in enumerate(
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1
+    )
+}
 
-    # Time-only "HH:MM" (5h window) — no date given, so resolve to the next
+# "HH:MM" (24h, codex <= 0.154) or "H:MM AM/PM" (12h, codex-cli 0.162: "12:46 AM", "11:46 PM").
+_CLOCK = r"(\d{1,2}):(\d{2})(?:\s*([AaPp])\.?[Mm]\.?)?"
+_CLOCK_ONLY_RE = re.compile(_CLOCK)
+_CLOCK_DAY_MONTH_RE = re.compile(_CLOCK + r"\s+on\s+(\d{1,2})\s+([A-Za-z]+)")
+_CLOCK_MONTH_DAY_RE = re.compile(_CLOCK + r"\s+on\s+([A-Za-z]+)\s+(\d{1,2})")
+
+
+def _clock(hour_s: str, minute_s: str, ampm: str | None) -> tuple[int, int] | None:
+    hour, minute = int(hour_s), int(minute_s)
+    if ampm:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if ampm.lower() == "p" else 0)
+    if hour > 23 or minute > 59:
+        return None
+    return hour, minute
+
+
+def _dated(
+    clock: tuple[int, int], day: int, month_name: str, now: datetime
+) -> datetime | None:
+    month = _MONTHS.get(month_name[:3].lower())
+    if month is None:
+        return None
+    try:
+        reset = datetime(now.year, month, day, clock[0], clock[1])
+    except ValueError:
+        return None
+    # The panel prints no year. A reset "on 2 Jan" read in late December belongs to next year.
+    if reset < now - timedelta(days=180):
+        try:
+            reset = reset.replace(year=reset.year + 1)
+        except ValueError:
+            return None
+    return reset
+
+
+def _try_parse_reset(text: str, now: datetime | None = None) -> datetime | None:
+    text = text.strip()
+    now = now or datetime.now()
+
+    # Time-only (5h window: "23:55" / "11:46 PM") — no date given, so resolve to the next
     # occurrence of that wall-clock time.
-    m_time = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+    m_time = _CLOCK_ONLY_RE.fullmatch(text)
     if m_time:
-        now = datetime.now()
-        reset = now.replace(
-            hour=int(m_time.group(1)),
-            minute=int(m_time.group(2)),
-            second=0,
-            microsecond=0,
-        )
+        clock = _clock(*m_time.groups())
+        if clock is None:
+            return None
+        reset = now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
         if reset <= now:
             reset += timedelta(days=1)
         return reset
 
-    # "HH:MM on DD Mon" — e.g. "04:13 on 19 May"
-    m = re.match(r"(\d{1,2}:\d{2})\s+on\s+(\d{1,2})\s+(\w+)", text)
+    # "HH:MM on DD Mon" / "H:MM AM on DD Mon" — e.g. "04:13 on 19 May", "12:46 AM on 18 Oct".
+    m = _CLOCK_DAY_MONTH_RE.match(text)
     if m:
-        time_str, day, month = m.group(1), m.group(2), m.group(3)
-        year = datetime.now().year
-        for fmt in ("%Y %d %B %H:%M", "%Y %d %b %H:%M"):
-            try:
-                return datetime.strptime(f"{year} {day} {month} {time_str}", fmt)
-            except ValueError:
-                continue
+        clock = _clock(*m.groups()[:3])
+        if clock is not None:
+            return _dated(clock, int(m.group(4)), m.group(5), now)
+        return None
+    m = _CLOCK_MONTH_DAY_RE.match(text)
+    if m:
+        clock = _clock(*m.groups()[:3])
+        if clock is not None:
+            return _dated(clock, int(m.group(5)), m.group(4), now)
+        return None
 
     # Relative "in Xh Ym" — no absolute time available.
     if text.lower().startswith("in "):
@@ -301,6 +362,26 @@ def _try_parse_reset(text: str) -> datetime | None:
             return datetime.strptime(m2.group(0), "%Y-%m-%d")
         except ValueError:
             pass
+    return None
+
+
+def validate_scraped_windows(windows: list[QuotaWindow]) -> str | None:
+    """Reason to REJECT a tmux-scraped window set, or None if it may be stored.
+
+    A scrape is the authoritative replacement of the stored windows, so a half-parsed one is worse
+    than none: a window without a reset time means the row was only partly understood (a changed
+    reset format, a panel caught mid-render, a status-line fragment taken for a limit row), and the
+    percentage next to it is then not trustworthy either -- "0 %" with no reset time is exactly how
+    such a failure used to look. Reject it so the last good value stays (and visibly ages) instead.
+    """
+    if not windows:
+        return "parse-empty"
+    for w in windows:
+        if not 0 <= w.percent_used <= 100:
+            return f"percent-out-of-range: {w.key}={w.percent_used}"
+    missing = [w.key for w in windows if w.resets_at is None]
+    if missing:
+        return f"reset-unparsed: {','.join(missing)}"
     return None
 
 
@@ -465,6 +546,7 @@ def decide_source(
     jsonl_ts: datetime | None,
     last_tmux_at: datetime | None,
     known_resets: list[datetime],
+    state_implausible: bool = False,
 ) -> SourceDecision:
     """Pick the data source for this cycle. All datetimes must be aware UTC.
 
@@ -474,7 +556,12 @@ def decide_source(
        data (jsonl or scrape) newer than that reset exists -> one tmux scrape.
     3. jsonl stale (>= 60 min / absent) AND last tmux scrape >= 60 min ago
        (or never)                      -> tmux scrape.
-    4. otherwise                       -> skip (keep last values, no error).
+    4. otherwise                       -> skip (keep last values, no error) -- unless the
+       STORED data is implausible (no windows, or a window without a reset time, e.g. left
+       behind by a scrape that only half parsed): then re-scrape after IMPLAUSIBLE_RETRY_SEC
+       instead of freezing the bad value for the rest of the hour.
+
+    An explicit ``ai-quota refresh`` bypasses this function (CodexProvider.scrape(force=True)).
     """
     if jsonl_ts is not None and (now - jsonl_ts).total_seconds() < JSONL_FRESH_SEC:
         return SourceDecision("jsonl", "jsonl-fresh")
@@ -493,7 +580,95 @@ def decide_source(
     if last_tmux_at is None or (now - last_tmux_at).total_seconds() >= TMUX_IDLE_SEC:
         return SourceDecision("scrape", "idle-fallback (jsonl stale, tmux due)")
 
+    if (
+        state_implausible
+        and last_tmux_at is not None
+        and (now - last_tmux_at).total_seconds() >= IMPLAUSIBLE_RETRY_SEC
+    ):
+        return SourceDecision("scrape", "stored data implausible (retry)")
+
     return SourceDecision("skip", "jsonl stale but tmux scraped recently")
+
+
+# ------------------------------------------------------------------
+# tmux driving helpers (pure enough to test against a scripted fake session)
+# ------------------------------------------------------------------
+
+# A selected menu row ("› 1. Update now ...", "› 1. Yes, continue"): codex is blocked on a prompt
+# and the composer is NOT ready. Must be checked BEFORE the composer, which looks the same ("›").
+_MENU_SELECTED_RE = re.compile(r"(?m)^\s*[›❯>]\s*\d+\.\s")
+# The empty/active composer line ("› Ask Codex to do anything"); old versions print "> ".
+_COMPOSER_RE = re.compile(r"(?m)^\s*[›❯>](?:\s|$)")
+_TRUST_RE = re.compile(r"trust|Yes, continue", re.IGNORECASE)
+_UPDATE_PROMPT_RE = re.compile(r"Update available|Update now", re.IGNORECASE)
+
+STARTUP_MAX_PROMPT_ACTIONS = 6
+STARTUP_MAX_SAME_PROMPT = 3
+
+
+def _wait_plain(
+    sess: Any,
+    pattern: "re.Pattern[str] | Callable[[str], Any]",
+    timeout: float,
+    interval: float = 0.5,
+) -> str:
+    """Poll the pane until *pattern* (compiled regex or predicate) matches the ANSI-stripped text.
+
+    Session.wait_for() matches the raw capture (``-e``, escape sequences included), where a
+    line-anchored pattern like "^\\s*›" fails behind a colour code. Returns the plain text.
+    """
+    match = pattern.search if hasattr(pattern, "search") else pattern
+    deadline = time.monotonic() + timeout
+    while True:
+        text = _strip_ansi(sess.capture())
+        if match(text):
+            return text
+        if time.monotonic() >= deadline:
+            raise TmuxTimeout(f"Timed out after {timeout}s waiting for {pattern!r}")
+        time.sleep(interval)
+
+
+def _first_menu_line(text: str) -> str:
+    m = re.search(r"(?m)^\s*[›❯>]\s*\d+\..*$", text)
+    return m.group(0).strip()[:80] if m else ""
+
+
+def _ready_composer(sess: Any, timeout: float) -> str | None:
+    """Get codex to an idle composer. Returns None when ready, else a ScrapeErr reason.
+
+    codex opens with a blocking prompt whenever something needs a decision: "trust this
+    directory", but also "Update available -- 1. Update now (runs `npm install -g ...`)". The
+    default-selected row is "Update now", and the first Enter pressed here used to ACCEPT it: codex
+    ran the installer and exited, the tmux session vanished mid-scrape, and every scrape for days
+    died with "capture-pane returned non-zero exit status 1" (a bare ">", "›" matched as 'ready'
+    on the menu cursor itself). Only the trust prompt is confirmed; update and every other menu is
+    dismissed with Escape ("esc skip") and never accepted.
+    """
+    last_menu = ""
+    same = 0
+    for _ in range(STARTUP_MAX_PROMPT_ACTIONS):
+        text = _wait_plain(
+            sess, lambda t: bool(_MENU_SELECTED_RE.search(t) or _COMPOSER_RE.search(t)), timeout
+        )
+        if not _MENU_SELECTED_RE.search(text):
+            return None
+        menu = _first_menu_line(text)
+        same = same + 1 if menu == last_menu else 1
+        last_menu = menu
+        if _UPDATE_PROMPT_RE.search(text):
+            log.warning("codex: update prompt on startup, skipping it with Escape (never accepted)")
+            key = "Escape"
+        elif _TRUST_RE.search(text):
+            log.info("codex: trust prompt detected, accepting")
+            key = "Enter"
+        else:
+            log.warning("codex: unexpected startup prompt %r, dismissing with Escape", menu)
+            key = "Escape"
+        if same > STARTUP_MAX_SAME_PROMPT:
+            return f"codex-blocked-by-prompt: {menu}"
+        sess.send_key(key)
+        time.sleep(1.0)
+    return f"codex-blocked-by-prompt: {last_menu}"
 
 
 class CodexProvider:
@@ -540,13 +715,12 @@ class CodexProvider:
         except OSError as exc:
             log.warning("codex: could not write tmux marker: %s", exc)
 
-    def _state_resets(self, account_name: str) -> list[datetime]:
-        """Known 5h/week resets_at from state.json (naive local -> aware UTC)."""
+    def _state_windows(self, account_name: str) -> dict[str, Any]:
         try:
             with open(self._state_json_path) as f:
                 state = json.load(f)
         except (OSError, ValueError):
-            return []
+            return {}
         windows = (
             state.get("providers", {})
             .get(self.name, {})
@@ -554,6 +728,11 @@ class CodexProvider:
             .get(account_name, {})
             .get("windows", {})
         )
+        return windows if isinstance(windows, dict) else {}
+
+    def _state_resets(self, account_name: str) -> list[datetime]:
+        """Known 5h/week resets_at from state.json (naive local -> aware UTC)."""
+        windows = self._state_windows(account_name)
         resets: list[datetime] = []
         for key in ("5h", "week"):
             raw = (windows.get(key) or {}).get("resets_at")
@@ -568,17 +747,39 @@ class CodexProvider:
             resets.append(ts.astimezone(timezone.utc))
         return resets
 
+    def _state_implausible(self, account_name: str) -> bool:
+        """Stored data that cannot be a real reading: nothing stored, a window with no reset
+        time (a half-parsed scrape / derived value), or a percentage outside 0..100."""
+        windows = self._state_windows(account_name)
+        if not windows:
+            return True
+        for w in windows.values():
+            if not isinstance(w, dict) or not w.get("resets_at"):
+                return True
+            pct = w.get("percent_used")
+            if not isinstance(pct, (int, float)) or not 0 <= pct <= 100:
+                return True
+        return False
+
+    def _codex_home(self, account: Account) -> Path:
+        return Path(account.env.get("CODEX_HOME") or "~/.codex").expanduser()
+
     def _load_jsonl(self, account: Account) -> tuple[dict[str, Any], datetime] | None:
-        codex_home = Path(account.env.get("CODEX_HOME") or "~/.codex").expanduser()
         try:
-            return latest_rollout_rate_limits(codex_home / "sessions")
+            return latest_rollout_rate_limits(self._codex_home(account) / "sessions")
         except Exception as exc:  # noqa: BLE001
             log.warning("codex: jsonl discovery failed (%s)", type(exc).__name__)
             return None
 
     # -- scrape entry point ----------------------------------------------------
 
-    def scrape(self, account: Account, timeout: int = 90) -> ScrapeResult:
+    def scrape(
+        self, account: Account, timeout: int = 90, *, force: bool = False
+    ) -> ScrapeResult:
+        """One reading. ``force=True`` (explicit ``ai-quota refresh``) skips the source decision
+        and always does a real tmux scrape: the rollout files only know this machine's sessions,
+        and the account is shared, so the operator asking for a refresh wants the server's number.
+        """
         now = datetime.now(timezone.utc)
         jsonl = self._load_jsonl(account)
         jsonl_ts = jsonl[1] if jsonl else None
@@ -591,12 +792,16 @@ class CodexProvider:
                 if reset is not None:
                     known_resets.append(reset)
 
-        decision = decide_source(
-            now=now,
-            jsonl_ts=jsonl_ts,
-            last_tmux_at=last_tmux,
-            known_resets=known_resets,
-        )
+        if force:
+            decision = SourceDecision("scrape", "forced refresh")
+        else:
+            decision = decide_source(
+                now=now,
+                jsonl_ts=jsonl_ts,
+                last_tmux_at=last_tmux,
+                known_resets=known_resets,
+                state_implausible=self._state_implausible(account.name),
+            )
         log.info(
             "codex: source decision account=%s action=%s (%s)",
             account.name,
@@ -629,6 +834,9 @@ class CodexProvider:
         except TmuxTimeout as exc:
             log.error("codex: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
+        except TmuxError as exc:
+            log.error("codex: tmux error account=%s err=%s", account.name, exc)
+            return ScrapeErr(f"tmux: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("codex: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
@@ -638,18 +846,19 @@ class CodexProvider:
         return result
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
-        with tmux_session("codex", env=account.env) as sess:
-            # 1. Wait for input prompt or trust prompt.
+        # Pin CODEX_HOME so the scraped account is the one the jsonl source reads, whatever the
+        # invoking shell exports (an inherited CODEX_HOME otherwise silently picks another
+        # account when `ai-quota refresh` is run from such a shell).
+        env = {**account.env, "CODEX_HOME": str(self._codex_home(account))}
+        with tmux_session("codex", env=env) as sess:
+            # 1. Get past blocking startup prompts (trust: confirm; update/other: Escape).
             log.debug("codex: waiting for initial prompt")
-            capture = sess.wait_for(r"[>❯›]|trust|Yes, continue", timeout=timeout)
+            blocked = _ready_composer(sess, timeout)
+            if blocked:
+                log.warning("codex: %s", blocked)
+                return ScrapeErr(blocked)
 
-            # 2. If trust prompt, press Enter to accept.
-            if "trust" in capture.lower() or "Yes, continue" in capture:
-                log.info("codex: trust prompt detected, accepting")
-                sess.send_key("Enter")
-                sess.wait_for(r"[>❯›]", timeout=timeout)
-
-            # 3. Send /status and submit.  Codex's slash-command autocomplete
+            # 2. Send /status and submit.  Codex's slash-command autocomplete
             #    pops up on "/" and swallows the first Enter (it accepts the
             #    highlighted completion into the composer instead of submitting),
             #    so submitting needs a second Enter.  We retry Enter until the
@@ -663,9 +872,7 @@ class CodexProvider:
             for attempt in range(4):
                 sess.send_key("Enter")
                 try:
-                    final_capture = sess.wait_for(
-                        _PANEL_READY_RE.pattern, timeout=min(timeout, 8)
-                    )
+                    final_capture = _wait_plain(sess, _PANEL_READY_RE, min(timeout, 8))
                     break
                 except TmuxTimeout:
                     log.info(
@@ -693,9 +900,18 @@ class CodexProvider:
                 log.warning("codex: status not loaded (dashes or empty)")
                 return ScrapeErr("codex-status-not-loaded")
 
-            if not windows:
-                log.warning("codex: no quota windows parsed from capture")
-                return ScrapeErr("parse-empty")
+            problem = validate_scraped_windows(windows)
+            if problem:
+                rows = [
+                    next((ln.strip() for ln in w.raw_text.splitlines() if _is_limit_line(ln)), w.key)
+                    for w in windows
+                ]
+                log.warning(
+                    "codex: scrape rejected (%s), keeping last stored values; rows: %s",
+                    problem,
+                    rows,
+                )
+                return ScrapeErr(problem)
 
             log.info(
                 "codex: scraped %d windows account=%s keys=%s",

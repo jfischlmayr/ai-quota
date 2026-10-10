@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import sys
@@ -62,7 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     # --- refresh ---
-    p_refresh = sub.add_parser("refresh", help="Force a scrape (respects min-interval).")
+    p_refresh = sub.add_parser(
+        "refresh",
+        help="Force a scrape (respects min-interval; bypasses provider skip rules).",
+    )
     p_refresh.add_argument("--provider", type=str, default=None, dest="refresh_provider")
 
     # --- status ---
@@ -310,7 +314,9 @@ def _cmd_refresh(args: argparse.Namespace, config: Config) -> None:
     from ai_quota.scheduler import _make_provider
 
     storage = _get_storage(config)
-    provider_filter: str | None = args.refresh_provider
+    # `ai-quota --provider X refresh` (global flag) and `ai-quota refresh --provider X` both work;
+    # the global one used to be ignored, so a "refresh one provider" scraped every provider.
+    provider_filter: str | None = args.refresh_provider or args.provider
 
     targets: list[tuple[str, Any]] = []
     for pname, pcfg in config.providers.items():
@@ -342,7 +348,12 @@ def _cmd_refresh(args: argparse.Namespace, config: Config) -> None:
 
             account = Account(name=acfg.name, env=acfg.env, extra=acfg.extra)
             print(f"  {pname}/{acfg.name}: scraping...", end="", flush=True)
-            result = provider.scrape(account)
+            # An explicit refresh must really scrape: providers with a "nothing to do this
+            # cycle" rule (codex) take force=True to bypass it.
+            if "force" in inspect.signature(provider.scrape).parameters:
+                result = provider.scrape(account, force=True)
+            else:
+                result = provider.scrape(account)
 
             if isinstance(result, ScrapeOk):
                 captured_at = datetime.now(timezone.utc)

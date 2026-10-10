@@ -424,6 +424,30 @@ def test_provider_stale_jsonl_recent_tmux_skips(tmp_path: Path, monkeypatch) -> 
     provider, account = _provider(tmp_path)
     _write_rollout(tmp_path / "codex-home", datetime.now(timezone.utc) - _min(120))
     provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(20))
+    # Rule 4 (skip) only holds while the STORED data is plausible: a window with a reset time.
+    # (Implausible stored data is re-scraped, see tests/test_codex_scrape.py.)
+    provider._state_json_path.parent.mkdir(parents=True, exist_ok=True)
+    provider._state_json_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "codex": {
+                        "accounts": {
+                            "default": {
+                                "windows": {
+                                    "week": {
+                                        "label": "Weekly · all models",
+                                        "percent_used": 30,
+                                        "resets_at": (datetime.now() + timedelta(days=3)).isoformat(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    )
 
     monkeypatch.setattr(
         provider,

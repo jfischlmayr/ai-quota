@@ -72,7 +72,7 @@ ai-quota --panel polybar                # Polybar format
 ai-quota --panel i3blocks               # i3blocks format
 
 ai-quota daemon                         # Run daemon in foreground
-ai-quota refresh [--provider X]         # Force a scrape (respects min-interval)
+ai-quota refresh [--provider X]         # Force a scrape (respects min-interval, bypasses skip rules)
 ai-quota status                         # Daemon status and last scrape times
 
 ai-quota report [--days 7] [--provider X] [--account Y]

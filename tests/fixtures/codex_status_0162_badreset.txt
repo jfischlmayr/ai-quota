@@ -1,0 +1,6 @@
+/status
+  >_ OpenAI Codex (v0.162.1)
+  Account:             user@example.com (Pro 100)
+  Weekly limit:        [████████████████████] 100% left (resets tomorrow around noon)
+› Ask Codex to do anything
+  GPT-6.1-Sol medium · Context 0% used · weekly 100% left

@@ -31,6 +31,10 @@ class TmuxTimeout(TmuxError):
     pass
 
 
+class TmuxSessionGone(TmuxError):
+    """The tmux session (or its server) no longer exists -- the CLI inside exited."""
+
+
 def _run(
     *args: str, timeout: float = 10, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
@@ -100,7 +104,15 @@ class Session:
         _run("send-keys", "-t", self.session_name, key)
 
     def capture(self) -> str:
-        result = _run("capture-pane", "-t", self.session_name, "-p", "-e")
+        try:
+            result = _run("capture-pane", "-t", self.session_name, "-p", "-e")
+        except subprocess.CalledProcessError as exc:
+            # tmux exits 1 for "can't find session" / "no server running". Surface it as
+            # what it means (the CLI exited) instead of a raw CalledProcessError.
+            raise TmuxSessionGone(
+                f"tmux session {self.session_name} is gone (exit {exc.returncode}); "
+                "the CLI inside exited early"
+            ) from exc
         return result.stdout
 
     def wait_for(

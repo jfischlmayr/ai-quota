@@ -1,0 +1,7 @@
+  >_ OpenAI Codex (v0.162.1)
+     ~/work
+  To get started, describe a task or try one of these commands:
+  /status - show current session configuration
+› Ask Codex to do anything
+  GPT-6.1-Sol medium · Context 0% used · weekly 100% left
+  ? for shortcuts
