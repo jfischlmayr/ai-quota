@@ -1,0 +1,5 @@
+ New MCP server found in .mcp.json: notes-server
+
+   Using this server lets it run commands on your machine.
+
+ Enter to confirm · Esc to dismiss

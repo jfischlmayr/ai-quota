@@ -41,7 +41,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ai_quota.config import DEFAULT_STATE_DIR, DEFAULT_STATE_JSON, AccountConfig
 from ai_quota.providers.base import (
@@ -51,7 +51,10 @@ from ai_quota.providers.base import (
     ScrapeOk,
     ScrapeResult,
     ScrapeSkip,
+    validate_scraped_windows,
 )
+from ai_quota.startup import clear_startup_prompts
+from ai_quota.startup import wait_plain as _wait_plain
 from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
@@ -365,26 +368,6 @@ def _try_parse_reset(text: str, now: datetime | None = None) -> datetime | None:
     return None
 
 
-def validate_scraped_windows(windows: list[QuotaWindow]) -> str | None:
-    """Reason to REJECT a tmux-scraped window set, or None if it may be stored.
-
-    A scrape is the authoritative replacement of the stored windows, so a half-parsed one is worse
-    than none: a window without a reset time means the row was only partly understood (a changed
-    reset format, a panel caught mid-render, a status-line fragment taken for a limit row), and the
-    percentage next to it is then not trustworthy either -- "0 %" with no reset time is exactly how
-    such a failure used to look. Reject it so the last good value stays (and visibly ages) instead.
-    """
-    if not windows:
-        return "parse-empty"
-    for w in windows:
-        if not 0 <= w.percent_used <= 100:
-            return f"percent-out-of-range: {w.key}={w.percent_used}"
-    missing = [w.key for w in windows if w.resets_at is None]
-    if missing:
-        return f"reset-unparsed: {','.join(missing)}"
-    return None
-
-
 # ------------------------------------------------------------------
 # Primary source: rate_limits lines from rollout-*.jsonl session files
 # ------------------------------------------------------------------
@@ -594,43 +577,10 @@ def decide_source(
 # tmux driving helpers (pure enough to test against a scripted fake session)
 # ------------------------------------------------------------------
 
-# A selected menu row ("› 1. Update now ...", "› 1. Yes, continue"): codex is blocked on a prompt
-# and the composer is NOT ready. Must be checked BEFORE the composer, which looks the same ("›").
-_MENU_SELECTED_RE = re.compile(r"(?m)^\s*[›❯>]\s*\d+\.\s")
 # The empty/active composer line ("› Ask Codex to do anything"); old versions print "> ".
+# A selected menu row looks the same ("›"), so the shared startup code checks menus FIRST.
 _COMPOSER_RE = re.compile(r"(?m)^\s*[›❯>](?:\s|$)")
 _TRUST_RE = re.compile(r"trust|Yes, continue", re.IGNORECASE)
-_UPDATE_PROMPT_RE = re.compile(r"Update available|Update now", re.IGNORECASE)
-
-STARTUP_MAX_PROMPT_ACTIONS = 6
-STARTUP_MAX_SAME_PROMPT = 3
-
-
-def _wait_plain(
-    sess: Any,
-    pattern: "re.Pattern[str] | Callable[[str], Any]",
-    timeout: float,
-    interval: float = 0.5,
-) -> str:
-    """Poll the pane until *pattern* (compiled regex or predicate) matches the ANSI-stripped text.
-
-    Session.wait_for() matches the raw capture (``-e``, escape sequences included), where a
-    line-anchored pattern like "^\\s*›" fails behind a colour code. Returns the plain text.
-    """
-    match = pattern.search if hasattr(pattern, "search") else pattern
-    deadline = time.monotonic() + timeout
-    while True:
-        text = _strip_ansi(sess.capture())
-        if match(text):
-            return text
-        if time.monotonic() >= deadline:
-            raise TmuxTimeout(f"Timed out after {timeout}s waiting for {pattern!r}")
-        time.sleep(interval)
-
-
-def _first_menu_line(text: str) -> str:
-    m = re.search(r"(?m)^\s*[›❯>]\s*\d+\..*$", text)
-    return m.group(0).strip()[:80] if m else ""
 
 
 def _ready_composer(sess: Any, timeout: float) -> str | None:
@@ -642,33 +592,16 @@ def _ready_composer(sess: Any, timeout: float) -> str | None:
     ran the installer and exited, the tmux session vanished mid-scrape, and every scrape for days
     died with "capture-pane returned non-zero exit status 1" (a bare ">", "›" matched as 'ready'
     on the menu cursor itself). Only the trust prompt is confirmed; update and every other menu is
-    dismissed with Escape ("esc skip") and never accepted.
+    dismissed with Escape ("esc skip") and never accepted. The loop lives in ai_quota.startup.
     """
-    last_menu = ""
-    same = 0
-    for _ in range(STARTUP_MAX_PROMPT_ACTIONS):
-        text = _wait_plain(
-            sess, lambda t: bool(_MENU_SELECTED_RE.search(t) or _COMPOSER_RE.search(t)), timeout
-        )
-        if not _MENU_SELECTED_RE.search(text):
-            return None
-        menu = _first_menu_line(text)
-        same = same + 1 if menu == last_menu else 1
-        last_menu = menu
-        if _UPDATE_PROMPT_RE.search(text):
-            log.warning("codex: update prompt on startup, skipping it with Escape (never accepted)")
-            key = "Escape"
-        elif _TRUST_RE.search(text):
-            log.info("codex: trust prompt detected, accepting")
-            key = "Enter"
-        else:
-            log.warning("codex: unexpected startup prompt %r, dismissing with Escape", menu)
-            key = "Escape"
-        if same > STARTUP_MAX_SAME_PROMPT:
-            return f"codex-blocked-by-prompt: {menu}"
-        sess.send_key(key)
-        time.sleep(1.0)
-    return f"codex-blocked-by-prompt: {last_menu}"
+    return clear_startup_prompts(
+        sess,
+        name="codex",
+        timeout=timeout,
+        composer_re=_COMPOSER_RE,
+        trust_re=_TRUST_RE,
+        accept_trust=lambda s, _text: s.send_key("Enter"),
+    )
 
 
 class CodexProvider:

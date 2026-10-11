@@ -1,0 +1,8 @@
+  Antigravity CLI
+
+  Do you trust the contents of this project?
+
+  /home/someone/project
+
+  ❯ No, exit
+    Yes, I trust this folder

@@ -5,7 +5,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 
 class WindowKey(str, enum.Enum):
@@ -63,6 +63,39 @@ class ScrapeSkip:
 
 
 ScrapeResult = ScrapeOk | ScrapeErr | ScrapeSkip
+
+def validate_scraped_windows(
+    windows: list[QuotaWindow],
+    *,
+    reset_optional: Callable[[QuotaWindow], bool] | None = None,
+) -> str | None:
+    """Reason to REJECT a tmux-scraped window set, or None if it may be stored.
+
+    A scrape is the authoritative replacement of the stored windows, so a half-parsed one is worse
+    than none: a window without a reset time means the row was only partly understood (a changed
+    reset format, a panel caught mid-render, a status-line fragment taken for a limit row), and the
+    percentage next to it is then not trustworthy either -- "0 %" with no reset time is exactly how
+    such a failure used to look. Reject it so the last good value stays (and visibly ages) instead.
+
+    Every window needs 0..100 % and a reset time. ``reset_optional(window)`` names the windows for
+    which a missing reset time is a legitimate reading rather than a parse failure: claude and
+    antigravity print no reset for a window that has not started (0 % used), so requiring one
+    there would reject every idle reading and freeze the stored value.
+    """
+    if not windows:
+        return "parse-empty"
+    for w in windows:
+        if not 0 <= w.percent_used <= 100:
+            return f"percent-out-of-range: {w.key}={w.percent_used}"
+    missing = [
+        w.key
+        for w in windows
+        if w.resets_at is None and not (reset_optional is not None and reset_optional(w))
+    ]
+    if missing:
+        return f"reset-unparsed: {','.join(missing)}"
+    return None
+
 
 ALLOWED_SLASH_COMMANDS = frozenset({"/status", "/stats", "/stats model", "/usage"})
 ALLOWED_NAV_KEYS = frozenset({"Enter", "Right", "Left", "Up", "Down", "Tab", "Escape", "BSpace"})

@@ -14,8 +14,15 @@ from ai_quota.providers.base import (
     ScrapeErr,
     ScrapeOk,
     ScrapeResult,
+    validate_scraped_windows,
 )
-from ai_quota.tmux import TmuxTimeout, tmux_session
+from ai_quota.startup import (
+    DIALOG_HINT_RE,
+    clear_startup_prompts,
+    select_and_confirm,
+    trust_accept_selected,
+)
+from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
 
@@ -75,22 +82,47 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
-# The folder-trust prompt is a selectable menu, not a plain confirm. Claude Code
-# >= 2.1.x pre-highlights "No, exit", so a bare Enter answers *no*: the CLI exits,
-# tmux tears the session down, and every later send-keys dies with an opaque
-# CalledProcessError instead of a readable scrape error. Move the cursor onto the
-# accept option first, and only then press Enter.
+# Startup screens (see ai_quota.startup for the rules): the folder-trust prompt is confirmed,
+# every other menu is dismissed with Escape, nothing else ever gets an Enter.
+#
+# The trust prompt is a selectable menu, not a plain confirm. Claude Code >= 2.1.x pre-highlights
+# "No, exit", so a bare Enter answers *no*: the CLI exits, tmux tears the session down, and every
+# later send-keys dies with an opaque CalledProcessError instead of a readable scrape error. Move
+# the cursor onto the accept option first, and only then press Enter.
 _TRUST_ACCEPT_RE = re.compile(r"yes,\s*i\s*trust", re.IGNORECASE)
-_TRUST_CURSOR_RE = re.compile(r"^\s*[>\u276f]")
+_TRUST_RE = re.compile(r"yes,\s*i\s*trust|quick safety check", re.IGNORECASE)
+# The trust dialog has no numbered rows, so it is a blocking menu in its own right, next to the
+# "Enter to confirm / Esc to dismiss" style footers other dialogs print.
+_MENU_RE = re.compile(f"{_TRUST_RE.pattern}|{DIALOG_HINT_RE.pattern}", re.IGNORECASE)
+# The composer prompt marker. Weak on purpose (a menu cursor looks the same): startup checks
+# for blocking menus first, so this only decides "something is drawn".
+_COMPOSER_RE = re.compile(r"[>❯]")
 _TRUST_MAX_MOVES = 4
+# Seconds the prompt marker needs before the input box accepts keys; the screen is re-checked
+# for dialogs after this pause, right before "/usage" + Enter are sent.
+_COMPOSER_SETTLE_SEC = 4.0
 
 
 def _trust_accept_selected(capture: str) -> bool:
     """True if the trust menu cursor already sits on the "Yes, I trust" option."""
-    for line in _strip_ansi(capture).splitlines():
-        if _TRUST_CURSOR_RE.match(line) and _TRUST_ACCEPT_RE.search(line):
-            return True
-    return False
+    return trust_accept_selected(capture, _TRUST_ACCEPT_RE)
+
+
+def _accept_trust(sess: object, text: str) -> str | None:
+    return select_and_confirm(
+        sess,
+        text,
+        _TRUST_ACCEPT_RE,
+        not_selectable="trust-accept-not-selectable",
+        max_moves=_TRUST_MAX_MOVES,
+    )
+
+
+def _reset_optional(window: QuotaWindow) -> bool:
+    """A window at 0 % used has not started, and Claude prints no "Resets" line for it (62 of
+    3185 stored session readings were exactly that). Anything above 0 % is a running window and
+    always has one: a missing reset there means the row was only partly parsed."""
+    return window.percent_used == 0
 
 
 def _parse_usage_tab(text: str) -> list[QuotaWindow]:
@@ -265,34 +297,31 @@ class ClaudeProvider:
         except TmuxTimeout as exc:
             log.error("claude: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
+        except TmuxError as exc:
+            log.error("claude: tmux error account=%s err=%s", account.name, exc)
+            return ScrapeErr(f"tmux: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("claude: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
         with tmux_session("claude", env=account.env) as sess:
-            # 1. Wait for either trust prompt or input box.
+            # 1. Get past blocking startup screens: trust prompt -> confirm, update/other
+            #    menu -> Escape. Only then is the composer ready for "/usage" + Enter.
             log.debug("claude: waiting for initial prompt")
-            capture = sess.wait_for(r"trust|[>❯]", timeout=timeout)
-
-            # 2. If trust prompt, select the accept option, then Enter.
-            if "trust" in capture.lower():
-                log.info("claude: trust prompt detected, accepting")
-                moves = 0
-                while not _trust_accept_selected(capture) and moves < _TRUST_MAX_MOVES:
-                    sess.send_key("Down")
-                    time.sleep(0.3)
-                    capture = sess.capture()
-                    moves += 1
-                if not _trust_accept_selected(capture):
-                    log.error("claude: trust menu has no selectable accept option")
-                    return ScrapeErr("trust-accept-not-selectable")
-                sess.send_key("Enter")
-                sess.wait_for(r"[>❯]", timeout=timeout)
-
-            # The prompt marker renders BEFORE the input box accepts keys — let it settle
-            # so the slash command is not dropped.
-            time.sleep(4)
+            blocked = clear_startup_prompts(
+                sess,
+                name="claude",
+                timeout=timeout,
+                composer_re=_COMPOSER_RE,
+                trust_re=_TRUST_RE,
+                accept_trust=_accept_trust,
+                menu_re=_MENU_RE,
+                settle=_COMPOSER_SETTLE_SEC,
+            )
+            if blocked:
+                log.warning("claude: %s", blocked)
+                return ScrapeErr(blocked)
 
             # 3. Open the dedicated usage panel directly (/usage — no /status + Right-nav),
             #    retrying once if the panel does not take.
@@ -316,6 +345,14 @@ class ClaudeProvider:
             if not windows:
                 log.warning("claude: no quota windows parsed from capture")
                 return ScrapeErr("parse-empty")
+            problem = validate_scraped_windows(windows, reset_optional=_reset_optional)
+            if problem:
+                log.warning(
+                    "claude: scrape rejected (%s), keeping last stored values; rows: %s",
+                    problem,
+                    [(w.key, w.percent_used, w.resets_at is not None) for w in windows],
+                )
+                return ScrapeErr(problem)
 
             log.info(
                 "claude: scraped %d windows account=%s keys=%s",

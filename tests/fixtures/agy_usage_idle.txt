@@ -1,0 +1,13 @@
+  Models & Quota
+
+  GEMINI MODELS
+    Weekly Limit
+      100% remaining
+    Five Hour Limit
+      100% remaining
+
+  CLAUDE AND GPT MODELS
+    Weekly Limit
+      98% remaining · Refreshes in 150h 2m
+    Five Hour Limit
+      100% remaining

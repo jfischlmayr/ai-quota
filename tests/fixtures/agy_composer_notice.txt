@@ -1,0 +1,6 @@
+  Antigravity CLI
+
+  > 
+
+┃ esc to dismiss
+  ? for shortcuts

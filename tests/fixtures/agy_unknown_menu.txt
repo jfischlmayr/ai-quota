@@ -1,0 +1,7 @@
+  Antigravity CLI
+
+  How do you want to sign in?
+
+  ❯ 1. Continue with Google
+    2. Use a Google Cloud project
+    3. Continue with Advanced SSO

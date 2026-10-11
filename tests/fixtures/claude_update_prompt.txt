@@ -1,0 +1,8 @@
+ Update available · 2.1.296 → 2.9.0
+ Release notes: https://example.invalid/claude-code/releases/latest
+
+❯ 1. Update now (runs `npm install -g @anthropic-ai/claude-code`)
+  2. Skip
+  3. Skip until next version
+
+ Enter to confirm · Esc to cancel

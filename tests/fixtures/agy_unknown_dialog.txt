@@ -1,0 +1,7 @@
+  Antigravity CLI
+
+  What's new in this version
+
+    Redesigned the Models & Quota page.
+
+  Press Enter/Esc to dismiss

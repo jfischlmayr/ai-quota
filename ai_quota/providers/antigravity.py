@@ -19,8 +19,10 @@ from ai_quota.providers.base import (
     ScrapeErr,
     ScrapeOk,
     ScrapeResult,
+    validate_scraped_windows,
 )
-from ai_quota.tmux import TmuxTimeout, tmux_session
+from ai_quota.startup import DIALOG_HINT_RE, clear_startup_prompts, select_and_confirm
+from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +40,34 @@ _LIMITS: list[tuple[re.Pattern[str], str, str]] = [
     (re.compile(r"Weekly Limit", re.IGNORECASE), "weekly", "weekly"),
     (re.compile(r"Five[- ]?Hour Limit", re.IGNORECASE), "5h", "5h"),
 ]
+
+
+# Startup screens (see ai_quota.startup for the rules). agy has a workspace-trust dialog ("Do you
+# trust the contents of this project?" / "Yes, I trust this folder" / "No, exit") and
+# "Press Enter/Esc to dismiss" dialogs; the first thing this scraper used to do was type "/usage"
+# and press Enter, i.e. answer whatever the first screen asked with its pre-selected row.
+_TRUST_ACCEPT_RE = re.compile(r"yes,\s*i\s*trust", re.IGNORECASE)
+_TRUST_RE = re.compile(r"do you trust the contents|yes,\s*i\s*trust", re.IGNORECASE)
+# The trust dialog's rows are not numbered, so it is a blocking menu in its own right.
+_MENU_RE = re.compile(f"{_TRUST_RE.pattern}|{DIALOG_HINT_RE.pattern}", re.IGNORECASE)
+# Something is drawn: the footer hint, a prompt marker at the end of the screen, or the banner.
+# The banner renders BEFORE the input box accepts keys (and possibly together with a dialog), so
+# this alone proves nothing; startup checks for blocking menus first and re-checks after settling.
+_COMPOSER_RE = re.compile(r"\? for shortcuts|[>❯]\s*$|Antigravity CLI")
+_COMPOSER_SETTLE_SEC = 3.0
+
+
+def _accept_trust(sess: object, text: str) -> str | None:
+    return select_and_confirm(
+        sess, text, _TRUST_ACCEPT_RE, not_selectable="trust-accept-not-selectable"
+    )
+
+
+def _reset_optional(window: QuotaWindow) -> bool:
+    """agy prints no "Refreshes in" for a window that has not started (100 % remaining) nor for a
+    5h row that is "Disabled: hit your weekly limit" (counted as 100 % used): 2538 of 2935 stored
+    5h readings had none. A PARTLY used window (1..99 %) is running and always has one."""
+    return window.percent_used in (0, 100)
 
 
 # Relative duration tokens in "Refreshes in 122h 36m" / "4h 40m" / "37m" / "2d 3h".
@@ -128,16 +158,31 @@ class AntigravityProvider:
         except TmuxTimeout as exc:
             log.error("antigravity: tmux timeout account=%s err=%s", account.name, exc)
             return ScrapeErr(f"timeout: {exc}")
+        except TmuxError as exc:
+            log.error("antigravity: tmux error account=%s err=%s", account.name, exc)
+            return ScrapeErr(f"tmux: {exc}")
         except Exception as exc:  # noqa: BLE001
             log.exception("antigravity: unexpected error account=%s", account.name)
             return ScrapeErr(f"error: {exc}")
 
     def _scrape_inner(self, account: Account, timeout: int) -> ScrapeResult:
         with tmux_session("agy", env=account.env) as sess:
-            # 1. Wait for input readiness — the banner ("Antigravity") renders BEFORE the
-            #    input box accepts keys, so wait for the ready marker, then let it settle.
-            sess.wait_for(r"\? for shortcuts|[>❯]\s*$|Antigravity CLI", timeout=timeout)
-            time.sleep(3)
+            # 1. Get past blocking startup screens (trust prompt -> confirm, any other dialog ->
+            #    Escape), then wait for input readiness: the banner renders BEFORE the input box
+            #    accepts keys, so settle, and look at the screen once more before typing.
+            blocked = clear_startup_prompts(
+                sess,
+                name="antigravity",
+                timeout=timeout,
+                composer_re=_COMPOSER_RE,
+                trust_re=_TRUST_RE,
+                accept_trust=_accept_trust,
+                menu_re=_MENU_RE,
+                settle=_COMPOSER_SETTLE_SEC,
+            )
+            if blocked:
+                log.warning("antigravity: %s", blocked)
+                return ScrapeErr(blocked)
 
             # 2. Open the usage panel (retry once if it doesn't take).
             capture = ""
@@ -157,6 +202,14 @@ class AntigravityProvider:
             if not windows:
                 log.warning("antigravity: no quota windows parsed from capture")
                 return ScrapeErr("parse-empty")
+            problem = validate_scraped_windows(windows, reset_optional=_reset_optional)
+            if problem:
+                log.warning(
+                    "antigravity: scrape rejected (%s), keeping last stored values; rows: %s",
+                    problem,
+                    [(w.key, w.percent_used, w.resets_at is not None) for w in windows],
+                )
+                return ScrapeErr(problem)
 
             log.info(
                 "antigravity: scraped %d windows account=%s keys=%s",
