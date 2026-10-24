@@ -4,14 +4,15 @@ Every codex session appends ``rate_limits`` events to
 ``$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`` — a purely local file, no
 network involved. Per 15-min daemon cycle :func:`decide_source` picks one of:
 
-1. **jsonl** — newest rollout ``rate_limits`` line is < 60 min old: use it,
-   no tmux launch.
+1. **jsonl** — newest rollout ``rate_limits`` line is < 14 min old: use it,
+   no tmux launch. (codex >= 0.16x keeps sessions in sqlite and the rollout files
+   no longer carry ``rate_limits``, so in practice this rarely fires.)
 2. **scrape (post-reset)** — a known 5h/week ``resets_at`` lies in the past,
    now >= resets_at + 30 min, and no data (jsonl or scrape) newer than that
    reset exists: one tmux scrape so the display shows the real post-reset
    values (the account is shared with a colleague).
-3. **scrape (idle)** — jsonl data is > 60 min old and the last tmux scrape is
-   > 60 min ago: scrape (effectively max 1x/hour while codex is idle).
+3. **scrape (idle)** — jsonl data is >= 14 min old and the last tmux scrape is
+   >= 14 min ago: scrape (effectively once per 15-min cycle).
 4. **skip** — otherwise do nothing; the last values stay and the cycle is NOT
    counted as a failure. Exception: if the STORED data is implausible (nothing
    stored, or a window without reset time) a re-scrape is allowed after 10 min.
@@ -53,18 +54,23 @@ from ai_quota.providers.base import (
     ScrapeSkip,
     validate_scraped_windows,
 )
-from ai_quota.startup import clear_startup_prompts
+from ai_quota.startup import clear_startup_prompts, find_blocking_menu, strip_ansi
 from ai_quota.startup import wait_plain as _wait_plain
 from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
 log = logging.getLogger(__name__)
 
 # Decision thresholds (see module docstring / decide_source).
-JSONL_FRESH_SEC = 60 * 60
-TMUX_IDLE_SEC = 60 * 60
+# Just under the 15-min daemon interval: the account is shared, and a colleague's usage
+# never shows up in the local jsonl, so only a /status scrape every cycle stays current.
+JSONL_FRESH_SEC = 14 * 60
+TMUX_IDLE_SEC = 14 * 60
 POST_RESET_GRACE_SEC = 30 * 60
 IMPLAUSIBLE_RETRY_SEC = 10 * 60
 ROLLOUT_MAX_FILES = 5
+# The update check pops its menu asynchronously, often only after "/status" is typed; with it on,
+# every scrape of codex >= 0.163 ended in "status panel never appeared". Off for the scrape only.
+CODEX_COMMAND = "codex -c check_for_update_on_startup=false"
 
 FIELD_KEYS: dict[str, list[str]] = {
     "5h": ["5h", "5-hour", "5 hour", "5-Hour"],
@@ -534,10 +540,10 @@ def decide_source(
     """Pick the data source for this cycle. All datetimes must be aware UTC.
 
     Rules (in order, operator-specified):
-    1. jsonl sample < 60 min old       -> use jsonl, no tmux.
+    1. jsonl sample < 14 min old       -> use jsonl, no tmux.
     2. a known resets_at is in the past, now >= resets_at + 30 min, and no
        data (jsonl or scrape) newer than that reset exists -> one tmux scrape.
-    3. jsonl stale (>= 60 min / absent) AND last tmux scrape >= 60 min ago
+    3. jsonl stale (>= 14 min / absent) AND last tmux scrape >= 14 min ago
        (or never)                      -> tmux scrape.
     4. otherwise                       -> skip (keep last values, no error) -- unless the
        STORED data is implausible (no windows, or a window without a reset time, e.g. left
@@ -783,7 +789,7 @@ class CodexProvider:
         # invoking shell exports (an inherited CODEX_HOME otherwise silently picks another
         # account when `ai-quota refresh` is run from such a shell).
         env = {**account.env, "CODEX_HOME": str(self._codex_home(account))}
-        with tmux_session("codex", env=env) as sess:
+        with tmux_session(CODEX_COMMAND, env=env) as sess:
             # 1. Get past blocking startup prompts (trust: confirm; update/other: Escape).
             log.debug("codex: waiting for initial prompt")
             blocked = _ready_composer(sess, timeout)
@@ -803,6 +809,17 @@ class CodexProvider:
 
             final_capture: str | None = None
             for attempt in range(4):
+                # codex 0.162 pops the update menu asynchronously, AFTER the composer is up, so
+                # it can land between typing /status and this Enter (whose pre-selected row is
+                # "Update now"). Never Enter into a menu: dismiss it and retype /status.
+                if find_blocking_menu(strip_ansi(sess.capture())):
+                    log.warning("codex: menu appeared after /status, dismissing with Escape")
+                    sess.send_key("Escape")
+                    time.sleep(1.0)
+                    if find_blocking_menu(strip_ansi(sess.capture())):
+                        return ScrapeErr("codex-blocked-by-prompt: late menu")
+                    sess.send_text("/status")
+                    time.sleep(1.0)
                 sess.send_key("Enter")
                 try:
                     final_capture = _wait_plain(sess, _PANEL_READY_RE, min(timeout, 8))

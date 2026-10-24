@@ -254,6 +254,36 @@ def test_update_prompt_is_skipped_never_accepted(tmp_path: Path, monkeypatch, fa
     assert sess.keys[0] == "Escape"
 
 
+def test_late_update_prompt_after_status_typed_is_skipped(
+    tmp_path: Path, monkeypatch, fast_clock
+) -> None:
+    """codex 0.162 renders the composer first and pops the update menu asynchronously, i.e.
+    after '/status' was already typed. The submit Enter then accepted 'Update now'."""
+    provider, account = _provider(tmp_path)
+
+    def on_key(sess: FakeSession, key: str):
+        if "Update now" in sess.screen:
+            assert key != "Enter", "update prompt accepted"
+            assert key == "Escape"
+            return _fx("codex_composer_0162.txt")
+        return _status_after_enter(_fx("codex_status_0162.txt"))(sess, key)
+
+    sess = FakeSession(_fx("codex_composer_0162.txt"), on_key)
+    real_send_text = sess.send_text
+
+    def send_text(text: str) -> None:
+        real_send_text(text)
+        if len(sess.texts) == 1:
+            sess.screen = _fx("codex_update_prompt_0162.txt")
+
+    sess.send_text = send_text
+    _install(monkeypatch, sess)
+    result = provider.scrape(account, timeout=2, force=True)
+    assert isinstance(result, ScrapeOk)
+    assert "Escape" in sess.keys
+    assert sess.texts == ["/status", "/status"]
+
+
 def test_update_prompt_that_will_not_go_away_fails_without_enter(
     tmp_path: Path, monkeypatch, fast_clock
 ) -> None:
@@ -327,6 +357,24 @@ def test_scrape_pins_codex_home_for_the_tmux_session(
     assert envs == [{"CODEX_HOME": str(tmp_path / "codex-home")}]
 
 
+def test_scrape_starts_codex_without_the_update_check(
+    tmp_path: Path, monkeypatch, fast_clock
+) -> None:
+    """The update menu pops up after "/status" is typed; the scrape turns the check off."""
+    provider, account = _provider(tmp_path)
+    sess = FakeSession(_fx("codex_composer_0162.txt"), _status_after_enter(_fx("codex_status_0162.txt")))
+    commands: list[str] = []
+
+    @contextmanager
+    def _fake_tmux_session(command, *, env=None, **kw):
+        commands.append(command)
+        yield sess
+
+    monkeypatch.setattr(codex, "tmux_session", _fake_tmux_session)
+    provider.scrape(account, timeout=2, force=True)
+    assert commands == ["codex -c check_for_update_on_startup=false"]
+
+
 # ── forced refresh vs. the skip rule ────────────────────────────────
 
 
@@ -370,12 +418,12 @@ GOOD_WINDOW = {
 
 
 def test_forced_refresh_scrapes_despite_recent_tmux_scrape(tmp_path: Path, monkeypatch) -> None:
-    """Exact situation from the log: jsonl stale, tmux scraped 20 min ago -> daemon skips, but an
+    """Exact situation from the log: jsonl stale, tmux scraped 10 min ago -> daemon skips, but an
     explicit refresh must go to tmux."""
     provider, account = _provider(tmp_path)
     _write_rollout(tmp_path / "codex-home", timedelta(hours=100))
     _write_state(provider, GOOD_WINDOW)
-    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(20))
+    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(10))
     scraped = ScrapeOk(windows=[QuotaWindow("week", "Weekly · all models", 5, resets_at=NOW_LOCAL)])
     calls: list[int] = []
     monkeypatch.setattr(provider, "_scrape_inner", lambda *a, **k: calls.append(1) or scraped)
@@ -400,7 +448,7 @@ def test_daemon_rescrapes_implausible_stored_state(tmp_path: Path, monkeypatch) 
     """Stored '0 %, no reset' (what a half-parsed scrape left behind) must not freeze for an hour."""
     provider, account = _provider(tmp_path)
     _write_rollout(tmp_path / "codex-home", timedelta(hours=100))
-    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(20))
+    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(12))
     scraped = ScrapeOk(windows=[QuotaWindow("week", "Weekly · all models", 5, resets_at=NOW_LOCAL)])
     monkeypatch.setattr(provider, "_scrape_inner", lambda *a, **k: scraped)
 
@@ -415,11 +463,11 @@ def test_daemon_rescrapes_implausible_stored_state(tmp_path: Path, monkeypatch) 
 
 def test_decide_source_implausible_retry_floor() -> None:
     kw = dict(now=NOW, jsonl_ts=NOW - _min(300), known_resets=[], state_implausible=True)
-    assert decide_source(last_tmux_at=NOW - _min(20), **kw).action == "scrape"
+    assert decide_source(last_tmux_at=NOW - _min(12), **kw).action == "scrape"
     # ...but not in a tight loop: a scrape 3 min ago is respected.
     assert decide_source(last_tmux_at=NOW - _min(3), **kw).action == "skip"
     kw["state_implausible"] = False
-    assert decide_source(last_tmux_at=NOW - _min(20), **kw).action == "skip"
+    assert decide_source(last_tmux_at=NOW - _min(12), **kw).action == "skip"
 
 
 # ── CLI: `refresh` ──────────────────────────────────────────────────

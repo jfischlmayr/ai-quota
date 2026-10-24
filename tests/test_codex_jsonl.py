@@ -161,14 +161,14 @@ def test_decide_rule1_fresh_jsonl_used_no_tmux() -> None:
     assert d.action == "jsonl"
 
 
-def test_decide_rule1_boundary_exactly_60min_is_stale() -> None:
+def test_decide_rule1_boundary_exactly_14min_is_stale() -> None:
     d = decide_source(
-        now=NOW, jsonl_ts=NOW - _min(60), last_tmux_at=None, known_resets=[]
+        now=NOW, jsonl_ts=NOW - _min(14), last_tmux_at=None, known_resets=[]
     )
     assert d.action != "jsonl"
     d2 = decide_source(
         now=NOW,
-        jsonl_ts=NOW - _min(60) + timedelta(seconds=1),
+        jsonl_ts=NOW - _min(14) + timedelta(seconds=1),
         last_tmux_at=None,
         known_resets=[],
     )
@@ -180,7 +180,7 @@ def test_decide_rule1_wins_over_post_reset() -> None:
     passed after the jsonl sample (rule 5 derives 0% for display instead)."""
     d = decide_source(
         now=NOW,
-        jsonl_ts=NOW - _min(50),
+        jsonl_ts=NOW - _min(10),
         last_tmux_at=NOW - _min(300),
         known_resets=[NOW - _min(40)],
     )
@@ -207,7 +207,7 @@ def test_decide_rule2_grace_not_elapsed_no_scrape() -> None:
     d = decide_source(
         now=NOW,
         jsonl_ts=NOW - _min(120),
-        last_tmux_at=NOW - _min(50),
+        last_tmux_at=NOW - _min(10),
         known_resets=[reset],
     )
     assert d.action == "skip"
@@ -230,7 +230,7 @@ def test_decide_rule2_data_newer_than_reset_no_scrape() -> None:
     d = decide_source(
         now=NOW,
         jsonl_ts=NOW - _min(240),
-        last_tmux_at=NOW - _min(50),  # newer than the reset
+        last_tmux_at=NOW - _min(10),  # newer than the reset
         known_resets=[reset],
     )
     assert d.action == "skip"
@@ -240,8 +240,8 @@ def test_decide_rule2_jsonl_newer_than_reset_no_scrape() -> None:
     reset = NOW - _min(240)
     d = decide_source(
         now=NOW,
-        jsonl_ts=NOW - _min(90),  # stale (>60m) but newer than the reset
-        last_tmux_at=NOW - _min(30),
+        jsonl_ts=NOW - _min(90),  # stale (>14m) but newer than the reset
+        last_tmux_at=NOW - _min(10),
         known_resets=[reset],
     )
     assert d.action == "skip"
@@ -251,7 +251,7 @@ def test_decide_rule2_future_reset_ignored() -> None:
     d = decide_source(
         now=NOW,
         jsonl_ts=NOW - _min(90),
-        last_tmux_at=NOW - _min(30),
+        last_tmux_at=NOW - _min(10),
         known_resets=[NOW + _min(60)],
     )
     assert d.action == "skip"
@@ -277,11 +277,11 @@ def test_decide_rule3_stale_jsonl_and_old_tmux_scrapes() -> None:
     assert "idle" in d.reason
 
 
-def test_decide_rule3_boundary_tmux_exactly_60min() -> None:
+def test_decide_rule3_boundary_tmux_exactly_14min() -> None:
     d = decide_source(
         now=NOW,
         jsonl_ts=NOW - _min(120),
-        last_tmux_at=NOW - _min(60),
+        last_tmux_at=NOW - _min(14),
         known_resets=[],
     )
     assert d.action == "scrape"
@@ -294,7 +294,7 @@ def test_decide_rule4_skip_when_tmux_recent() -> None:
     d = decide_source(
         now=NOW,
         jsonl_ts=NOW - _min(120),
-        last_tmux_at=NOW - _min(30),
+        last_tmux_at=NOW - _min(10),
         known_resets=[],
     )
     assert d.action == "skip"
@@ -423,7 +423,7 @@ def test_provider_fresh_jsonl_no_tmux(tmp_path: Path, monkeypatch) -> None:
 def test_provider_stale_jsonl_recent_tmux_skips(tmp_path: Path, monkeypatch) -> None:
     provider, account = _provider(tmp_path)
     _write_rollout(tmp_path / "codex-home", datetime.now(timezone.utc) - _min(120))
-    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(20))
+    provider._write_tmux_marker("default", datetime.now(timezone.utc) - _min(10))
     # Rule 4 (skip) only holds while the STORED data is plausible: a window with a reset time.
     # (Implausible stored data is re-scraped, see tests/test_codex_scrape.py.)
     provider._state_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -496,8 +496,8 @@ def test_provider_post_reset_triggers_tmux(tmp_path: Path, monkeypatch) -> None:
     (day_dir / "rollout-2026-07-05T00-10-00-test.jsonl").write_text(
         json.dumps(line) + "\n"
     )
-    # Last tmux scrape 50 min ago: rule 3 would NOT fire (< 60 min), but the
-    # marker predates the reset (40 min ago) -> no data since the reset.
+    # Last tmux scrape 50 min ago: the marker predates the reset (40 min ago) -> no data
+    # since the reset. (With TMUX_IDLE_SEC = 14 min rule 3 would fire here too.)
     provider._write_tmux_marker("default", now - _min(50))
 
     scraped = ScrapeOk(windows=[_window("5h", 3)])
