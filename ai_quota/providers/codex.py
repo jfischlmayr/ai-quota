@@ -54,7 +54,12 @@ from ai_quota.providers.base import (
     ScrapeSkip,
     validate_scraped_windows,
 )
-from ai_quota.startup import clear_startup_prompts, find_blocking_menu, strip_ansi
+from ai_quota.startup import (
+    UPDATE_PROMPT_RE,
+    clear_startup_prompts,
+    find_blocking_menu,
+    strip_ansi,
+)
 from ai_quota.startup import wait_plain as _wait_plain
 from ai_quota.tmux import TmuxError, TmuxTimeout, tmux_session
 
@@ -588,6 +593,21 @@ def decide_source(
 _COMPOSER_RE = re.compile(r"(?m)^\s*[›❯>](?:\s|$)")
 _TRUST_RE = re.compile(r"trust|Yes, continue", re.IGNORECASE)
 
+# The folder-trust prompt is never answered: Enter saves a permanent trust decision for the
+# working directory (the daemon runs in $HOME), Escape means "Quit" and kills codex mid-scrape
+# (2026-11, mectec: journal "menu appeared after /status, dismissing with Escape", then
+# "tmux session ... is gone (exit 1)"). Trusting a folder is the operator's decision.
+TRUST_REQUIRED = (
+    "codex-trust-required: codex asks to trust the working directory for this account; "
+    "ai-quota never answers that prompt (trust a scrape folder yourself, then retry)"
+)
+
+
+def _is_trust_menu(text: str, menu: str) -> bool:
+    # An "Update available" text elsewhere on the screen is a banner; a menu whose own line is
+    # the update row is an update menu, not a trust prompt.
+    return bool(_TRUST_RE.search(text)) and UPDATE_PROMPT_RE.search(menu) is None
+
 
 def _ready_composer(sess: Any, timeout: float) -> str | None:
     """Get codex to an idle composer. Returns None when ready, else a ScrapeErr reason.
@@ -597,8 +617,9 @@ def _ready_composer(sess: Any, timeout: float) -> str | None:
     default-selected row is "Update now", and the first Enter pressed here used to ACCEPT it: codex
     ran the installer and exited, the tmux session vanished mid-scrape, and every scrape for days
     died with "capture-pane returned non-zero exit status 1" (a bare ">", "›" matched as 'ready'
-    on the menu cursor itself). Only the trust prompt is confirmed; update and every other menu is
-    dismissed with Escape ("esc skip") and never accepted. The loop lives in ai_quota.startup.
+    on the menu cursor itself). The trust prompt fails the scrape with TRUST_REQUIRED and gets no
+    key at all; update and every other menu is dismissed with Escape ("esc skip") and never
+    accepted. The loop lives in ai_quota.startup.
     """
     return clear_startup_prompts(
         sess,
@@ -606,7 +627,7 @@ def _ready_composer(sess: Any, timeout: float) -> str | None:
         timeout=timeout,
         composer_re=_COMPOSER_RE,
         trust_re=_TRUST_RE,
-        accept_trust=lambda s, _text: s.send_key("Enter"),
+        accept_trust=lambda _s, _text: TRUST_REQUIRED,
     )
 
 
@@ -790,7 +811,7 @@ class CodexProvider:
         # account when `ai-quota refresh` is run from such a shell).
         env = {**account.env, "CODEX_HOME": str(self._codex_home(account))}
         with tmux_session(CODEX_COMMAND, env=env) as sess:
-            # 1. Get past blocking startup prompts (trust: confirm; update/other: Escape).
+            # 1. Get past blocking startup prompts (trust: fail, no key; update/other: Escape).
             log.debug("codex: waiting for initial prompt")
             blocked = _ready_composer(sess, timeout)
             if blocked:
@@ -811,8 +832,14 @@ class CodexProvider:
             for attempt in range(4):
                 # codex 0.162 pops the update menu asynchronously, AFTER the composer is up, so
                 # it can land between typing /status and this Enter (whose pre-selected row is
-                # "Update now"). Never Enter into a menu: dismiss it and retype /status.
-                if find_blocking_menu(strip_ansi(sess.capture())):
+                # "Update now"). Never Enter into a menu: dismiss it and retype /status. A late
+                # trust prompt gets no key: Escape there means "Quit".
+                text = strip_ansi(sess.capture())
+                menu = find_blocking_menu(text)
+                if menu:
+                    if _is_trust_menu(text, menu):
+                        log.warning("codex: %s", TRUST_REQUIRED)
+                        return ScrapeErr(TRUST_REQUIRED)
                     log.warning("codex: menu appeared after /status, dismissing with Escape")
                     sess.send_key("Escape")
                     time.sleep(1.0)

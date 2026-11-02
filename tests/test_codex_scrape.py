@@ -296,19 +296,62 @@ def test_update_prompt_that_will_not_go_away_fails_without_enter(
     assert "Enter" not in sess.keys
 
 
-def test_trust_prompt_is_confirmed(tmp_path: Path, monkeypatch, fast_clock) -> None:
+@pytest.mark.parametrize("fixture", ["codex_trust_prompt.txt", "codex_trust_folder.txt"])
+def test_startup_trust_prompt_fails_without_any_key(
+    tmp_path: Path, monkeypatch, fast_clock, fixture: str
+) -> None:
+    """Enter would save a permanent trust decision for the daemon's cwd ($HOME); Escape is
+    "Quit". The trust prompt is the operator's decision: no key, a readable error instead."""
     provider, account = _provider(tmp_path)
+    sess = FakeSession(_fx(fixture))
+    _install(monkeypatch, sess)
+    result = provider.scrape(account, timeout=2, force=True)
+    assert isinstance(result, ScrapeErr)
+    assert result.reason == codex.TRUST_REQUIRED
+    assert result.reason.startswith("codex-trust-required")
+    assert sess.keys == []
+    assert sess.texts == []
+
+
+def test_late_trust_prompt_after_status_typed_fails_without_any_key(
+    tmp_path: Path, monkeypatch, fast_clock
+) -> None:
+    """2026-11, mectec: the trust prompt showed up after '/status' was typed and the late-menu
+    path dismissed it with Escape, i.e. "Quit": codex exited and tmux reported exit 1."""
+    provider, account = _provider(tmp_path)
+    sess = FakeSession(_fx("codex_composer_0162.txt"))
+    real_send_text = sess.send_text
+
+    def send_text(text: str) -> None:
+        real_send_text(text)
+        sess.screen = _fx("codex_trust_folder.txt")
+
+    sess.send_text = send_text
+    _install(monkeypatch, sess)
+    result = provider.scrape(account, timeout=2, force=True)
+    assert isinstance(result, ScrapeErr)
+    assert result.reason == codex.TRUST_REQUIRED
+    assert sess.keys == []
+    assert sess.texts == ["/status"]
+
+
+def test_update_menu_mentioning_trust_is_still_only_skipped(
+    tmp_path: Path, monkeypatch, fast_clock
+) -> None:
+    """The word 'trust' elsewhere on an update menu screen must not turn it into a trust prompt."""
+    provider, account = _provider(tmp_path)
+    screen = "  Trust and safety notes in the release\n" + _fx("codex_update_prompt_0162.txt")
 
     def on_key(sess: FakeSession, key: str):
-        if "Yes, continue" in sess.screen:
-            assert key == "Enter"
+        if "Update now" in sess.screen:
+            assert key == "Escape"
             return _fx("codex_composer_0162.txt")
         return _status_after_enter(_fx("codex_status_0162.txt"))(sess, key)
 
-    sess = FakeSession(_fx("codex_trust_prompt.txt"), on_key)
+    sess = FakeSession(screen, on_key)
     _install(monkeypatch, sess)
     assert isinstance(provider.scrape(account, timeout=2, force=True), ScrapeOk)
-    assert sess.keys[0] == "Enter"
+    assert sess.keys[0] == "Escape"
 
 
 def test_ansi_coloured_prompt_is_still_recognised(tmp_path: Path, monkeypatch, fast_clock) -> None:
