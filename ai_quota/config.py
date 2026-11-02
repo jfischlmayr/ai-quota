@@ -96,6 +96,9 @@ def _parse_account(provider_name: str, raw: dict) -> AccountConfig:
     elif provider_name == "codex":
         if "home" in raw:
             env["CODEX_HOME"] = _expand(raw["home"])
+        # Folder codex is started in for this account only; checked before every scrape.
+        if "workdir" in raw:
+            extra["workdir"] = _expand(raw["workdir"])
     elif provider_name == "gemini":
         if "home" in raw:
             env["GEMINI_CLI_HOME"] = _expand(raw["home"])

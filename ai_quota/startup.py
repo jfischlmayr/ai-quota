@@ -140,7 +140,7 @@ def clear_startup_prompts(
         # An "Update available" text elsewhere on the screen is a banner, not a reason to dismiss
         # the trust dialog; only a menu whose own line is the update row is an update menu.
         if trust_re.search(text) and UPDATE_PROMPT_RE.search(menu) is None:
-            log.info("%s: trust prompt detected, accepting", name)
+            log.info("%s: trust prompt detected", name)
             problem = accept_trust(sess, text)
             if problem:
                 log.error("%s: %s", name, problem)

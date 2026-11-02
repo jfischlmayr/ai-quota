@@ -60,24 +60,29 @@ class Session:
         width: int = _DEFAULT_WIDTH,
         height: int = _DEFAULT_HEIGHT,
         session_prefix: str = "aq",
+        cwd: str | None = None,
     ) -> None:
         self.session_name = f"{session_prefix}-{uuid.uuid4().hex[:12]}"
         self._command = command
         self._env = env or {}
         self._width = width
         self._height = height
+        self._cwd = cwd
         self._alive = False
 
     def start(self) -> None:
         env_args: list[str] = []
         for k, v in self._env.items():
             env_args.extend(["-e", f"{k}={v}"])
+        # No cwd: tmux starts the CLI in the caller's cwd, as before.
+        cwd_args = ["-c", self._cwd] if self._cwd else []
         _run(
             "new-session",
             "-d",
             "-s", self.session_name,
             "-x", str(self._width),
             "-y", str(self._height),
+            *cwd_args,
             *env_args,
             self._command,
         )
@@ -166,6 +171,7 @@ def tmux_session(
     width: int = _DEFAULT_WIDTH,
     height: int = _DEFAULT_HEIGHT,
     session_prefix: str = "aq",
+    cwd: str | None = None,
 ) -> Generator[Session, None, None]:
     """Context manager that starts and guarantees cleanup of a tmux session."""
     sess = Session(
@@ -174,6 +180,7 @@ def tmux_session(
         width=width,
         height=height,
         session_prefix=session_prefix,
+        cwd=cwd,
     )
     sess.start()
     try:

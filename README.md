@@ -137,7 +137,12 @@ accounts = [
 [providers.codex]
 enabled = true
 interval_minutes = 10
-accounts = [{ name = "default", home = "~/.codex" }]
+accounts = [
+  { name = "default", home = "~/.codex" },
+  # Optional per account: start codex in this folder instead of the daemon's cwd. It must
+  # exist, be yours, not be group/world-writable and contain no symlinks; else the scrape fails.
+  { name = "work", home = "~/.codex-work", workdir = "~/.config/ai-quota/scrape-workdirs/work" },
+]
 
 [providers.gemini]
 enabled = false

@@ -37,7 +37,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import stat
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -601,6 +603,11 @@ TRUST_REQUIRED = (
     "codex-trust-required: codex asks to trust the working directory for this account; "
     "ai-quota never answers that prompt (trust a scrape folder yourself, then retry)"
 )
+# The trust prompt's own question. Passed as menu_re, so a trust prompt WITHOUT numbered rows
+# still counts as a blocking menu instead of a ready composer (which would get "/status" + Enter).
+_TRUST_PROMPT_RE = re.compile(
+    r"Trust this folder\?|Do you trust the (?:contents|files)", re.IGNORECASE
+)
 
 
 def _is_trust_menu(text: str, menu: str) -> bool:
@@ -627,8 +634,31 @@ def _ready_composer(sess: Any, timeout: float) -> str | None:
         timeout=timeout,
         composer_re=_COMPOSER_RE,
         trust_re=_TRUST_RE,
+        menu_re=_TRUST_PROMPT_RE,
         accept_trust=lambda _s, _text: TRUST_REQUIRED,
     )
+
+
+def check_workdir(path: str) -> str | None:
+    """None if *path* is a safe per-account start folder for codex, else a ScrapeErr reason.
+
+    The folder decides which project trust codex applies, so a wrong one must never silently
+    fall back to the daemon's cwd: absolute, an existing directory owned by this user, not
+    group/world-writable, no symlink anywhere in the path. ai-quota never creates it.
+    """
+    bad = "codex-workdir-invalid: " + path
+    # realpath == path: absolute, normalised (no "..", ".", trailing "/") and no symlink.
+    if os.path.realpath(path) != path:
+        return bad + " (not absolute and normalised, or contains a symlink)"
+    try:
+        st = os.stat(path)
+    except OSError:
+        return bad + " (missing)"
+    if not stat.S_ISDIR(st.st_mode):
+        return bad + " (not a directory)"
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        return bad + " (wrong owner or group/world-writable)"
+    return None
 
 
 class CodexProvider:
@@ -810,7 +840,15 @@ class CodexProvider:
         # invoking shell exports (an inherited CODEX_HOME otherwise silently picks another
         # account when `ai-quota refresh` is run from such a shell).
         env = {**account.env, "CODEX_HOME": str(self._codex_home(account))}
-        with tmux_session(CODEX_COMMAND, env=env) as sess:
+        # Optional per-account start folder (config `workdir`). Without one, codex starts in the
+        # daemon's cwd as before; a configured but unsafe one fails the scrape, no fallback.
+        workdir = account.extra.get("workdir")
+        if workdir is not None:
+            problem = check_workdir(workdir)
+            if problem:
+                log.warning("codex: account=%s %s", account.name, problem)
+                return ScrapeErr(problem)
+        with tmux_session(CODEX_COMMAND, env=env, cwd=workdir) as sess:
             # 1. Get past blocking startup prompts (trust: fail, no key; update/other: Escape).
             log.debug("codex: waiting for initial prompt")
             blocked = _ready_composer(sess, timeout)
@@ -835,7 +873,7 @@ class CodexProvider:
                 # "Update now"). Never Enter into a menu: dismiss it and retype /status. A late
                 # trust prompt gets no key: Escape there means "Quit".
                 text = strip_ansi(sess.capture())
-                menu = find_blocking_menu(text)
+                menu = find_blocking_menu(text, _TRUST_PROMPT_RE)
                 if menu:
                     if _is_trust_menu(text, menu):
                         log.warning("codex: %s", TRUST_REQUIRED)
@@ -843,7 +881,7 @@ class CodexProvider:
                     log.warning("codex: menu appeared after /status, dismissing with Escape")
                     sess.send_key("Escape")
                     time.sleep(1.0)
-                    if find_blocking_menu(strip_ansi(sess.capture())):
+                    if find_blocking_menu(strip_ansi(sess.capture()), _TRUST_PROMPT_RE):
                         return ScrapeErr("codex-blocked-by-prompt: late menu")
                     sess.send_text("/status")
                     time.sleep(1.0)
