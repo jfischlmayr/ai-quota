@@ -192,6 +192,8 @@ def _parse_usage_tab(text: str) -> list[QuotaWindow]:
 
 # Trailing "(Europe/Vienna)" timezone annotation Claude appends to reset times.
 _TZ_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+# Progress suffix Claude appends to the weekly reset (since 2026-12-11): "... (Europe/Vienna) · day 3 of 7".
+_DAY_OF_WEEK_RE = re.compile(r"\s*[·•|-]\s*day\s+\d+\s+of\s+\d+\s*$", re.IGNORECASE)
 # "4pm", "4:30pm", "9 pm" -> 12h clock with am/pm.
 _CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*([ap]m)$", re.IGNORECASE)
 # "Jul 1, 4pm" / "July 1 4:30pm" -> month name, day, clock (no year).
@@ -220,7 +222,7 @@ def _try_parse_reset(text: str, *, now: datetime | None = None) -> datetime | No
     """
     now = now or datetime.now()
     # Drop the trailing "(Timezone)" annotation; we store naive local times.
-    raw = _TZ_PAREN_RE.sub("", text).strip()
+    raw = _TZ_PAREN_RE.sub("", _DAY_OF_WEEK_RE.sub("", text.strip())).strip()
     if not raw:
         return None
 

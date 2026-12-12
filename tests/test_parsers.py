@@ -489,3 +489,26 @@ def test_trust_accept_selected_ignores_ansi() -> None:
         "\u276f Yes", "\x1b[1m\u276f\x1b[0m Yes"
     )
     assert _trust_accept_selected(coloured) is True
+
+
+# ── Claude: "· day N of 7" suffix on the weekly reset line (2026-12-11) ──
+
+
+def test_claude_week_reset_with_day_of_week_suffix() -> None:
+    """The all-models week row now reads 'Resets Dec 17, 6pm (Europe/Vienna) · day 3 of 7'.
+    The suffix made the reset unparsable and every scrape was rejected (reset-unparsed: week)."""
+    text = (FIXTURES / "claude_usage_day_of_week_20261212.txt").read_text()
+    week = {w.key: w for w in _parse_usage_tab(text)}["week"]
+    assert week.percent_used == 30
+    assert week.resets_at is not None
+    assert (week.resets_at.month, week.resets_at.day, week.resets_at.hour) == (12, 17, 18)
+
+
+def test_claude_reset_day_suffix_variants() -> None:
+    now = datetime(2026, 12, 12, 10, 0)
+    for raw in (
+        "Dec 17, 6pm (Europe/Vienna) · day 3 of 7",
+        "Dec 17, 6pm · day 3 of 7",
+        "Dec 17, 6pm (Europe/Vienna)",
+    ):
+        assert _try_parse_reset(raw, now=now) == datetime(2026, 12, 17, 18, 0), raw

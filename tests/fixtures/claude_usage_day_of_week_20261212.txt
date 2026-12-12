@@ -1,0 +1,16 @@
+  Settings  Status   Config   Usage   Stats
+  Current week (all models)
+  ██████████████┃                                    30% used
+  Resets Dec 17, 6pm (Europe/Vienna) · day 3 of 7
+  Current week (Fable)
+                ┃                                    0% used
+  Resets Dec 17, 6pm (Europe/Vienna)
+  Usage credits
+  Usage credits are off · /usage-credits to turn them on
+  Session
+  Estimated cost:         $0.0000
+  Total duration (API):   0s
+  Total duration (wall):  4s
+  Total code changes:     0 lines added, 0 lines removed
+  Usage:                  0 input, 0 output, 0 cache read, 0 cache write
+  ←/→ to switch · esc to close
