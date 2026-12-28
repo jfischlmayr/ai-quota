@@ -199,8 +199,9 @@ _PROGRESS_RE = re.compile(
 )
 # "4pm", "4:30pm", "9 pm" -> 12h clock with am/pm.
 _CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?\s*([ap]m)$", re.IGNORECASE)
-# "Jul 1, 4pm" / "July 1 4:30pm" -> month name, day, clock (no year).
-_MONTH_DAY_TIME_RE = re.compile(r"^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(.+)$")
+# "Jul 1, 4pm" / "July 1 4:30pm" -> month name, day, clock. Claude adds the year only when the
+# reset falls into the next one: "Jan 3, 2027, 6am".
+_MONTH_DAY_TIME_RE = re.compile(r"^([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(?:(\d{4}),?\s+)?(.+)$")
 # "in ~3h" / "in 3 hours".
 _REL_HOURS_RE = re.compile(r"^in\s+~?\s*(\d+)\s*h", re.IGNORECASE)
 
@@ -241,10 +242,10 @@ def _try_parse_reset(text: str, *, now: datetime | None = None) -> datetime | No
         except ValueError:
             continue
 
-    # 2. "Jul 1, 4pm" -- month + day + clock, no year. Infer the nearest year.
+    # 2. "Jul 1, 4pm" -- month + day + clock. Without a year, infer the nearest one.
     md = _MONTH_DAY_TIME_RE.match(raw)
     if md:
-        clock = _parse_clock(md.group(3))
+        clock = _parse_clock(md.group(4))
         if clock is not None:
             month = None
             for mon_fmt, token in (("%b", md.group(1)[:3]), ("%B", md.group(1))):
@@ -255,11 +256,12 @@ def _try_parse_reset(text: str, *, now: datetime | None = None) -> datetime | No
                     continue
             if month is not None:
                 try:
-                    dt = datetime(now.year, month, int(md.group(2)), clock[0], clock[1])
+                    year = int(md.group(3) or now.year)
+                    dt = datetime(year, month, int(md.group(2)), clock[0], clock[1])
                 except ValueError:
                     return None
                 # Year boundary: a date well in the past means next year's reset.
-                if dt < now - timedelta(days=1):
+                if not md.group(3) and dt < now - timedelta(days=1):
                     dt = dt.replace(year=now.year + 1)
                 return dt
 
